@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Mega Commands
 // @namespace    https://github.com/kempanator
-// @version      0.184
+// @version      0.185
 // @description  Commands for AMQ Chat
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -158,7 +158,6 @@ let autoStartGeneration = 0;
 let rejoinOperation = null;
 let rejoinActionDepth = 0;
 let rankedDivisionId;
-let gameSettingsController = new AbortController();
 let autoStatus;
 let autoSwitch;
 let autoThrow;
@@ -2923,9 +2922,8 @@ const commandRegistry = [
             if (args.length === 1) return reply(String(commandPersist[key]));
             const value = getOptionByAlias(persistBooleanAliases, argsLower[1]);
             if (value === undefined) return reply("Use true/false, on/off, yes/no, or 1/0.", true);
-            commandPersist[key] = value;
+            setCommandPersistence(key, value);
             reply(`${key} persist set to ${value}`);
-            saveSettings();
         },
     },
     {
@@ -3204,8 +3202,9 @@ const commandRegistry = [
 
             const animeId = parseBoundedInteger(args[0], 1);
             if (Number.isNaN(animeId)) return reply("invalid anilist id", true);
-            const room = captureGameSettingsRoom();
+            const gameId = lobby.gameId;
             const anime = await getAnimeFromAnilistId(animeId);
+            if (lobby.gameId !== gameId) return false;
             if (!anime) return reply("invalid anilist id", true);
             const genreIdsByName = {};
             for (const [genreId, genreName] of Object.entries(idTranslator.genreNames)) {
@@ -3228,7 +3227,7 @@ const commandRegistry = [
                     vintage: settings.vintage,
                     genre: settings.genre,
                 };
-            }, room);
+            });
         },
     },
     {
@@ -5155,7 +5154,6 @@ function runRejoinAction(operation, action) {
 // Invalidate pending room actions when the active view changes
 function handleRoomNavigation(view) {
     resetRoomAutomation();
-    invalidateGameSettings();
     cancelAutoStart();
     if (rejoinOperation?.expectedView === view) {
         rejoinOperation.expectedView = null;
@@ -5179,7 +5177,6 @@ function installRoomActionHooks() {
             owner[name] = function (...args) {
                 rankedDivisionId = owner === ranked ? args[0] : undefined;
                 resetRoomAutomation();
-                invalidateGameSettings();
                 cancelRejoin();
                 cancelAutoStart();
                 return original.apply(this, args);
@@ -5233,28 +5230,22 @@ function queueTaskByKey(key, operation) {
     return task;
 }
 
-// Send requests one at a time per response event, with timeout and cancellation cleanup
-// A synchronous command callback returns false when no request was sent
-function requestSocketResponse(event, command, { accept = () => true, timeout = 10000, signal } = {}) {
+// Send requests one at a time per response event and clean up the listener after a reply or timeout
+function requestSocketResponse(event, command, { accept = () => true, timeout = 10000 } = {}) {
     return queueTaskByKey("socket:" + event, () => new Promise((resolve, reject) => {
         let listener;
         let timer;
         let finished = false;
-        // Settle cancellation through the normal request cleanup
-        const onAbort = () => finish(new Error(`Cancelled waiting for ${event}`));
-        // Settle once and release the timer, abort handler, and response listener
+        // Settle once and release the timeout and response listener
         const finish = (error, data) => {
             if (finished) return;
             finished = true;
             clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbort);
             listener?.unbindListener();
             if (error) reject(error);
             else resolve(data);
         };
         try {
-            if (signal?.aborted) return onAbort();
-            signal?.addEventListener("abort", onAbort, { once: true });
             listener = new Listener(event, data => {
                 try {
                     if (accept(data)) finish(null, data);
@@ -5263,10 +5254,7 @@ function requestSocketResponse(event, command, { accept = () => true, timeout = 
             });
             timer = setTimeout(() => finish(new Error(`Timed out waiting for ${event}`)), timeout);
             listener.bindListener();
-            if (typeof command === "function") {
-                if (command() === false) finish(null, undefined);
-            }
-            else socket.sendCommand(command);
+            socket.sendCommand(command);
         }
         catch (error) { finish(error); }
     }));
@@ -5977,6 +5965,7 @@ function createCommandWindow() {
         { action: "newVersion", title: "New Version", id: "mcAlertNewVersion", popout: true, chat: false, console: true },
     ]);
 
+    buildPersistTab();
     bindStorageControls();
 
     $("#mcCommandPrefixInput").val(commandPrefix).on("change", function () {
@@ -6024,34 +6013,39 @@ function commandWindowTemplate() {
         <div class="modal fade tab-modal" id="mcSettingsModal" tabindex="-1" role="dialog">
             <div class="modal-dialog" role="document" style="width: 800px">
                 <div class="modal-content">
-                    <div class="modal-header" style="padding: 3px 0 0 0">
-                        <button type="button" class="close" data-dismiss="modal">
-                            <span aria-hidden="true">×</span>
-                        </button>
-                        <h4 class="modal-title">Mega Commands</h4>
-                        <div id="mcTabContainer" class="tabContainer">
-                            <button type="button" id="mcDocumentationTab" class="tab clickAble" data-tab="mcDocumentation">
-                                <span>Commands</span>
+                    <div class="modal-header">
+                        <div>
+                            <button type="button" class="close" data-dismiss="modal">
+                                <span aria-hidden="true">×</span>
                             </button>
-                            <button type="button" id="mcActiveTab" class="tab clickAble selected" data-tab="mcActive">
-                                <span>Active</span>
-                            </button>
-                            <button type="button" id="mcHotkeyTab" class="tab clickAble" data-tab="mcHotkey">
-                                <span>Hotkey</span>
-                            </button>
-                            <button type="button" id="mcAlertsTab" class="tab clickAble" data-tab="mcAlerts">
-                                <span>Alerts</span>
-                            </button>
-                            <button type="button" id="mcOrderTab" class="tab clickAble" data-tab="mcOrder">
-                                <span>Order</span>
-                            </button>
-                            <button type="button" id="mcStorageTab" class="tab clickAble" data-tab="mcStorage">
-                                <span>Storage</span>
-                            </button>
-                            <button type="button" id="mcInfoTab" class="tab clickAble" style="width: 45px; margin-right: -10px; padding-right: 8px; float: right;" data-tab="mcInfo">
-                                <span><i class="fa fa-info-circle" aria-hidden="true"></i></span>
-                            </button>
+                            <h4 class="modal-title">Mega Commands</h4>
                         </div>
+                    </div>
+                    <div id="mcTabContainer" class="tabContainer">
+                        <button type="button" id="mcDocumentationTab" class="tab clickAble selected" data-tab="mcDocumentation">
+                            <span class="h5">Commands</span>
+                        </button>
+                        <button type="button" id="mcActiveTab" class="tab clickAble" data-tab="mcActive">
+                            <span class="h5">Active</span>
+                        </button>
+                        <button type="button" id="mcHotkeyTab" class="tab clickAble" data-tab="mcHotkey">
+                            <span class="h5">Hotkey</span>
+                        </button>
+                        <button type="button" id="mcAlertsTab" class="tab clickAble" data-tab="mcAlerts">
+                            <span class="h5">Alerts</span>
+                        </button>
+                        <button type="button" id="mcOrderTab" class="tab clickAble" data-tab="mcOrder">
+                            <span class="h5">Order</span>
+                        </button>
+                        <button type="button" id="mcPersistTab" class="tab clickAble" data-tab="mcPersist">
+                            <span class="h5">Persist</span>
+                        </button>
+                        <button type="button" id="mcStorageTab" class="tab clickAble" data-tab="mcStorage">
+                            <span class="h5">Storage</span>
+                        </button>
+                        <button type="button" id="mcInfoTab" class="tab clickAble right" data-tab="mcInfo" title="Script info">
+                            <span class="h5"><i class="fa fa-info-circle" aria-hidden="true"></i></span>
+                        </button>
                     </div>
                     <div class="modal-body" style="overflow-y: auto; max-height: calc(100vh - 150px);">
                         <div id="mcDocumentationContainer" class="tabSection" data-tab="mcDocumentation" style="height: 500px; margin-top: 10px;">
@@ -6093,8 +6087,8 @@ function commandWindowTemplate() {
                                             <div class="customCheckbox"><input type="checkbox" id="mcOrderQuizBarCheckbox"><label for="mcOrderQuizBarCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div>
                                             <label for="mcOrderQuizBarCheckbox">Use custom order</label>
                                         </div>
-                                        <button type="button" id="mcOrderQuizBarRefreshButton" class="mcOrderAction" title="Find new options and reapply the current order">Refresh</button>
-                                        <button type="button" id="mcOrderQuizBarResetButton" class="mcOrderAction" title="Clear the saved order and restore the default order">Reset</button>
+                                        <button type="button" id="mcOrderQuizBarRefreshButton" class="btn btn-default btn-sm" title="Find new options and reapply the current order">Refresh</button>
+                                        <button type="button" id="mcOrderQuizBarResetButton" class="btn btn-default btn-sm" title="Clear the saved order and restore the default order">Reset</button>
                                     </div>
                                     <ul id="mcOrderQuizBarList" class="mcOrderList"></ul>
                                 </section>
@@ -6105,13 +6099,20 @@ function commandWindowTemplate() {
                                             <div class="customCheckbox"><input type="checkbox" id="mcOrderGearMenuCheckbox"><label for="mcOrderGearMenuCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div>
                                             <label for="mcOrderGearMenuCheckbox">Use custom order</label>
                                         </div>
-                                        <button type="button" id="mcOrderGearMenuRefreshButton" class="mcOrderAction" title="Find new menu entries and reapply the current order">Refresh</button>
-                                        <button type="button" id="mcOrderGearMenuResetButton" class="mcOrderAction" title="Clear the saved order and restore the default order">Reset</button>
+                                        <button type="button" id="mcOrderGearMenuRefreshButton" class="btn btn-default btn-sm" title="Find new menu entries and reapply the current order">Refresh</button>
+                                        <button type="button" id="mcOrderGearMenuResetButton" class="btn btn-default btn-sm" title="Clear the saved order and restore the default order">Reset</button>
                                     </div>
                                     <ul id="mcOrderGearMenuList" class="mcOrderList"></ul>
                                 </section>
                             </div>
                             <p class="mcOrderHelp">Drag the items around to the desired order. Buttons added by other scripts are included automatically.</p>
+                        </div>
+                        <div id="mcPersistContainer" class="tabSection" data-tab="mcPersist" style="margin: 10px 0;">
+                            <div class="mcPersistToolbar">
+                                <p>Choose which settings to remember after reloading AMQ.</p>
+                                <button type="button" id="mcPersistResetButton" class="btn btn-default btn-sm">Reset to defaults</button>
+                            </div>
+                            <div id="mcPersistOptions"></div>
                         </div>
                         <div id="mcStorageContainer" class="tabSection" data-tab="mcStorage" style="margin: 10px 0;">
                             <h4 class="text-center">Local Storage</h4>
@@ -6140,6 +6141,37 @@ function commandWindowTemplate() {
             </div>
         </div>
     `;
+}
+
+// Show a checkbox for every setting supported by /persist
+function buildPersistTab() {
+    const $options = $("#mcPersistOptions");
+    $options.html(Object.entries(commandPersist).map(([name, enabled]) => /*html*/`
+        <label class="mcPersistOption">
+            <input type="checkbox" id="mcPersist-${name}" name="${name}" ${enabled ? "checked" : ""}>
+            ${name}
+        </label>
+    `).join(""));
+    $options.on("change", "input", ({ currentTarget }) => {
+        setCommandPersistence(currentTarget.name, currentTarget.checked);
+    });
+    $("#mcPersistResetButton").on("click", resetCommandPersistence);
+}
+
+// Save a persistence preference and keep its checkbox in sync with /persist
+function setCommandPersistence(name, enabled) {
+    commandPersist[name] = enabled;
+    $(`#mcPersist-${name}`).prop("checked", enabled);
+    saveSettings();
+}
+
+// Restore the default persistence preferences and refresh all checkboxes with one save
+function resetCommandPersistence() {
+    commandPersist = { ...storedSettingSchema.commandPersist.default };
+    for (const input of document.querySelectorAll("#mcPersistOptions input")) {
+        input.checked = commandPersist[input.name];
+    }
+    saveSettings();
 }
 
 // Keep storage import, export, deletion, and confirmation behavior in one place
@@ -7355,40 +7387,6 @@ function popoutMessage(head, body) {
 
 // === Room settings and navigation ===
 
-// Abort settings operations tied to the previous room or host session
-function invalidateGameSettings() {
-    gameSettingsController.abort();
-    gameSettingsController = new AbortController();
-}
-
-// Capture the room and cancellation signal for a settings operation
-function captureGameSettingsRoom() {
-    return { gameId: lobby.gameId, signal: gameSettingsController.signal };
-}
-
-// Check that a settings operation still targets the same hosted lobby
-function isGameSettingsRoomCurrent(room) {
-    return !room.signal.aborted && lobby.inLobby && lobby.isHost && lobby.gameId === room.gameId;
-}
-
-// Commit through the client and detect whether it sent a settings request
-function submitGameSettings() {
-    // The native commit returns no result. Observe its synchronous send to distinguish
-    // a request from a no-op or validation failure without duplicating its validation
-    const sendCommand = socket.sendCommand;
-    let sent = false;
-    // Forward requests unchanged while recording native settings submissions
-    socket.sendCommand = function (command, ...args) {
-        if (command?.type === "lobby" && command.command === "change game settings") sent = true;
-        return sendCommand.call(this, command, ...args);
-    };
-    try {
-        lobby.changeGameSettings();
-        return sent;
-    }
-    finally { socket.sendCommand = sendCommand; }
-}
-
 // Reset gameplay settings without overwriting the current room name, privacy, or password
 function createDefaultGameSettingsPatch() {
     const settings = JSON.parse(JSON.stringify(hostModal.DEFUALT_SETTINGS));
@@ -7398,53 +7396,38 @@ function createDefaultGameSettingsPatch() {
     return settings;
 }
 
-// Accept a top-level patch, or a synchronous callback returning one from a fresh draft
-// Nested settings are complete groups, matching hostModal.updateSetting()
-// Resolve false if the room/host session changed; completion is not a server success guarantee
-async function changeGameSettings(update, room = captureGameSettingsRoom()) {
-    if (!isGameSettingsRoomCurrent(room)) return false;
-    const patch = typeof update === "function" ? null : JSON.parse(JSON.stringify(update));
-    try {
-        return await queueTaskByKey("game settings", async () => {
-            if (!isGameSettingsRoomCurrent(room)) return false;
-            // Native room-setting responses defer their form updates by one timer turn
-            // Enter the next operation after those updates, then apply and commit together
-            await new Promise(resolve => setTimeout(resolve, 1));
-            if (!isGameSettingsRoomCurrent(room)) return false;
-            const current = hostModal.getSettings(true);
-            if (
-                !current
-                && typeof update === "function"
-            ) {
-                throw new Error("Current game settings are invalid; correct the form or reset defaults");
-            }
-            const changes = typeof update === "function" ? update(JSON.parse(JSON.stringify(current))) : patch;
-            if (!changes) return true;
-            if (typeof changes !== "object" || Array.isArray(changes) || typeof changes.then === "function") {
-                throw new Error("Game settings updates must return a synchronous settings patch");
-            }
-            const entries = Object.entries(changes);
-            const formChanges = entries.filter(([key, value]) => !current || JSON.stringify(current[key]) !== JSON.stringify(value));
-            const roomChanges = entries.some(([key, value]) => JSON.stringify(lobby.settings[key]) !== JSON.stringify(value));
-            if (!formChanges.length && !roomChanges) return true;
-            // Song count updates redistribute song-type and selection counts synchronously
-            formChanges.sort(([a], [b]) => a === b ? 0 : a === "numberOfSongs" ? -1 : b === "numberOfSongs" ? 1 : 0);
-            for (const [key, value] of formChanges) {
-                if (!isGameSettingsRoomCurrent(room)) return false;
-                hostModal.updateSetting(key, value);
-            }
-            if (!isGameSettingsRoomCurrent(room)) return false;
-            await requestSocketResponse("Room Settings Changed", submitGameSettings, {
-                signal: room.signal,
-                accept: () => isGameSettingsRoomCurrent(room),
-            });
-            return true;
-        });
+// Apply a patch or update the current host form, then let AMQ validate and submit it
+function changeGameSettings(update) {
+    if (!lobby.inLobby || !lobby.isHost) return false;
+
+    const current = hostModal.getSettings(true);
+    let changes = update;
+    if (typeof update === "function") {
+        if (!current) {
+            throw new Error("Current game settings are invalid; correct the form or reset defaults");
+        }
+        changes = update(JSON.parse(JSON.stringify(current)));
     }
-    catch (error) {
-        if (!isGameSettingsRoomCurrent(room)) return false;
-        throw error;
+    if (!changes) return true;
+
+    const entries = Object.entries(changes);
+    const countChanges = Object.hasOwn(changes, "numberOfSongs") && current?.numberOfSongs !== changes.numberOfSongs;
+    const formChanges = entries.filter(([key, value]) =>
+        JSON.stringify(current?.[key]) !== JSON.stringify(value)
+        || (countChanges && (key === "songType" || key === "songSelection"))
+    );
+    if (!formChanges.length && entries.every(([key, value]) => JSON.stringify(lobby.settings[key]) === JSON.stringify(value))) {
+        return true;
     }
+    if (socket._disconnected) throw new Error("Can’t change room settings while disconnected from AMQ.");
+
+    // Changing the song count adjusts distribution sliders, so apply it first.
+    if (countChanges) hostModal.updateSetting("numberOfSongs", changes.numberOfSongs);
+    for (const [key, value] of formChanges) {
+        if (key !== "numberOfSongs") hostModal.updateSetting(key, value);
+    }
+    lobby.changeGameSettings();
+    return true;
 }
 
 // Input text, return name that matches the closest
@@ -8611,7 +8594,6 @@ function bindRoomLifecycleListeners() {
     for (const event of ["Game Starting", "game closed"]) {
         bindGameListener(event, () => {
             resetRoomAutomation();
-            invalidateGameSettings();
             cancelAutoStart();
         });
     }
@@ -8619,14 +8601,12 @@ function bindRoomLifecycleListeners() {
         bindGameListener(event, data => {
             if (data.error) return;
             resetRoomAutomation();
-            invalidateGameSettings();
             cancelRejoin();
             cancelAutoStart();
             checkAutoStart();
         });
     }
     bindGameListener("Host Promotion", () => {
-        invalidateGameSettings();
         cancelAutoStart();
         checkAutoStart();
     });
@@ -9430,7 +9410,7 @@ class HotkeyController {
     }
 }
 
-// Register script information and its command-window shortcut
+// Register script information for the installed userscripts menu
 function registerScriptInfo() {
     AMQ_addScriptData({
         name: "Mega Commands",
@@ -9462,17 +9442,19 @@ function registerScriptInfo() {
 // Apply styles
 function applyStyles() {
     let css = /*css*/ `
-        #mcSettingsModal .tabContainer > button.tab {
+        #mcTabContainer > .tab {
+            display: flex;
+            align-items: flex-start;
+            justify-content: center;
             background: transparent;
             border: 0;
-            padding-left: 0;
         }
-        #mcSettingsModal .tabContainer > button.tab:first-child {
-            padding-left: 20px;
+        #mcTabContainer > .tab > .h5 {
+            font-size: inherit;
+            margin: 5px 0;
         }
-        #mcSettingsModal .tabContainer > button.tab > span {
-            display: block;
-            margin: 0 5px;
+        #mcInfoTab {
+            min-width: 45px;
         }
         #mcActiveContainer {
             display: flex;
@@ -9572,6 +9554,32 @@ function applyStyles() {
         #mcHotkeyTable button.hk-input.unset {
             color: gray;
         }
+        .mcPersistToolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 10px;
+        }
+        .mcPersistToolbar > p {
+            margin: 0;
+        }
+        #mcPersistOptions {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+            gap: 8px 12px;
+        }
+        .mcPersistOption {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin: 0;
+            font-weight: normal;
+            cursor: pointer;
+        }
+        .mcPersistOption > input {
+            margin: 0;
+        }
         #mcAlertsTable th {
             font-weight: bold;
             padding: 0px 20px 5px 0;
@@ -9639,24 +9647,6 @@ function applyStyles() {
         .mcOrderToggle .customCheckbox {
             flex-shrink: 0;
         }
-        .mcOrderAction, .mcOrderHandle {
-            color: inherit;
-            background: transparent;
-            border: 1px solid #6d6d6d;
-            border-radius: 0;
-            cursor: pointer;
-        }
-        .mcOrderAction {
-            padding: 3px 7px;
-            font-size: 12px;
-        }
-        .mcOrderAction:hover, .mcOrderHandle:hover {
-            background: rgba(255, 255, 255, 0.12);
-        }
-        .mcOrderAction:focus-visible, .mcOrderHandle:focus-visible {
-            outline: 2px solid #80c7ff;
-            outline-offset: 2px;
-        }
         .mcOrderList {
             list-style: none;
             padding: 0;
@@ -9680,7 +9670,17 @@ function applyStyles() {
             padding: 0;
             flex-shrink: 0;
             cursor: grab;
+            color: inherit;
+            background: transparent;
             border: none;
+            border-radius: 0;
+        }
+        .mcOrderHandle:hover {
+            background: rgba(255, 255, 255, 0.12);
+        }
+        .mcOrderHandle:focus-visible {
+            outline: 2px solid #80c7ff;
+            outline-offset: 2px;
         }
         .mcOrderPosition {
             min-width: 16px;
