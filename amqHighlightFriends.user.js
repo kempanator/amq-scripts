@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Highlight Friends
 // @namespace    https://github.com/kempanator
-// @version      2.7
+// @version      2.8
 // @description  Apply colors to player names and add an answer summary table
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -805,27 +805,14 @@ async function resetColors() {
 
 // Add the summary entry point to AMQ's quiz toolbar
 function createMenuButton() {
-    addQuizBarButton({
-        id: "hfSummaryButton",
-        label: "Player Summary",
-        icon: "fa-users",
-        onClick: toggleSummaryWindow
-    });
-}
-
-// Mount one quiz toolbar button and retain AMQ's native layout and reorder hooks
-function addQuizBarButton({ id, label, icon, onClick }) {
-    if (document.getElementById(id)) return;
-    const $row = $("#qpOptionContainer > div");
-    installQuizBarLayout($row);
-
-    const $icon = icon.trimStart().startsWith("<") ? $(icon) : $("<i>", { class: `fa ${icon}` });
-    $icon.addClass("qpMenuItem").attr("aria-hidden", "true");
-    const $button = $("<button>", { id, type: "button", class: "clickAble qpOption amqScriptQuizBarButton" })
-        .append($icon, $("<span>", { class: "sr-only", text: label }))
-        .on("click", onClick);
-    addHoverHelp($button, { content: label });
-    $row.append($button);
+    const $button = $(`
+        <button id="hfSummaryButton" type="button" class="clickAble qpOption">
+            <i class="fa fa-users qpMenuItem" aria-hidden="true"></i>
+            <span class="sr-only">Player Summary</span>
+        </button>
+    `).on("click", toggleSummaryWindow);
+    addHoverHelp($button, { content: "Player Summary" });
+    $("#qpOptionContainer > div").append($button);
 }
 
 // Show hints on hover and dismiss them before a click can act on the UI
@@ -851,56 +838,7 @@ function addHoverHelp($controls, options = {}) {
     });
 }
 
-// Share one stylesheet and track only the added width owned by script buttons
-function installQuizBarLayout($row) {
-    const row = $row[0];
-    if (row.hasAttribute("data-amq-script-quiz-bar")) return;
-    row.setAttribute("data-amq-script-quiz-bar", "");
-
-    const slotWidth = 35;
-    const buttonGap = 5;
-    if (!document.getElementById("amqScriptQuizBarStyle")) {
-        const style = document.createElement("style");
-        style.id = "amqScriptQuizBarStyle";
-        style.textContent = /*css*/`
-            #qpOptionContainer .amqScriptQuizBarButton {
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
-                width: ${slotWidth - buttonGap}px;
-                height: 100%;
-                margin: 0 ${buttonGap}px 0 0;
-                padding: 0;
-                border: 0;
-                background: transparent;
-                color: inherit;
-            }
-            #qpOptionContainer .amqScriptQuizBarButton:hover {
-                opacity: 0.7;
-            }
-            #qpOptionContainer .amqScriptQuizBarButton .qpMenuItem {
-                margin-top: 0;
-            }
-            #qpOptionContainer .amqScriptQuizBarButton svg {
-                width: 100%;
-                height: 20px;
-            }
-        `;
-        document.head.appendChild(style);
-    }
-
-    const $bar = $row.parent();
-    let appliedWidth = 0;
-    const observer = new MutationObserver(() => {
-        const addedWidth = $row.children(".amqScriptQuizBarButton").length * slotWidth;
-        if (addedWidth === appliedWidth) return;
-        $bar.width((index, width) => width + addedWidth - appliedWidth);
-        appliedWidth = addedWidth;
-    });
-    observer.observe(row, { childList: true });
-}
-
-// Register the script and its settings location in AMQ's installed-script menu
+// Register script information for the installed userscripts menu
 function registerScriptInfo() {
     AMQ_addScriptData({
         name: "Highlight Friends",
@@ -1759,6 +1697,24 @@ function applyStyles() {
     const style = document.createElement("style");
     style.id = "highlightFriendsStyle";
     style.textContent = /*css*/`
+        #hfSummaryButton {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 100%;
+            margin: 0 5px 0 0;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+        }
+        #hfSummaryButton:hover {
+            opacity: 0.7;
+        }
+        #hfSummaryButton .qpMenuItem {
+            margin-top: 0;
+        }
         #hfSummaryWindow .modal-header {
             display: flex;
             align-items: center;
