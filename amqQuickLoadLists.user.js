@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Quick Load Lists
 // @namespace    https://github.com/kempanator
-// @version      0.30
+// @version      0.31
 // @description  Adds a window for saving and quick loading anime lists
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -19,55 +19,137 @@ How to open the window:
 
 "use strict";
 if (typeof Listener === "undefined") return;
-const loadInterval = setInterval(() => {
-    if (document.querySelector("#loadingScreen.hidden")) {
-        clearInterval(loadInterval);
-        setup();
-    }
-}, 500);
 
-const saveData = validateLocalStorage("quickLoadLists");
 let quickLoadListsWindow;
-let savedLists = saveData.savedLists ?? [];
-let selectedColor = saveData.selectedColor ?? "#4497ea";
-let autoUpdateOnLogin = saveData.autoUpdateOnLogin ?? false; //current list in game settings, not this script
-let hotKeys = {
-    qllWindow: loadHotkey("qllWindow", "Q", false, true, false),
-    animeListModal: loadHotkey("animeListModal"),
-    removeList: loadHotkey("removeList"),
-};
-let loadListActive = null;
+let savedLists;
+let selectedColor;
+let autoUpdateOnLogin;  //current list in game settings, not this script
+let hotkeyController;
+let pendingListLoad = null;
+let $listBody;
+let $editTable;
 
-// cached jquery objects
-const $anilistUsername = $("#aniListUserNameInput");
-const $anilistLastUpdate = $("#aniListLastUpdateDate");
-const $malUsername = $("#malUserNameInput");
-const $malLastUpdate = $("#malLastUpdateDate");
-const $kitsuUsername = $("#kitsuUserNameInput");
-const $kitsuLastUpdate = $("#kitsuLastUpdated");
-const $animeoshiUsername = $("#animeOshiUserNameInput");
-const $animeoshiLastUpdate = $("#animeOshiLastUpdateDate");
-
-const listTypeMap = {
-    anilist: "ANILIST",
-    myanimelist: "MAL",
-    kitsu: "KITSU",
-    animeoshi: "ANIME_OSHI"
+const storageKey = "quickLoadLists";
+const listLoadTimeoutMs = 30000;
+const listProviders = {
+    anilist: {
+        shortName: "ANI",
+        commandType: "ANILIST",
+        profileUrl: "https://anilist.co/user/",
+        usernameSelector: "#aniListUserNameInput",
+        lastUpdateSelector: "#aniListLastUpdateDate",
+        updateEvent: "aniListLastUpdate update"
+    },
+    myanimelist: {
+        shortName: "MAL",
+        commandType: "MAL",
+        profileUrl: "https://myanimelist.net/profile/",
+        usernameSelector: "#malUserNameInput",
+        lastUpdateSelector: "#malLastUpdateDate",
+        updateEvent: "malLastUpdate update"
+    },
+    kitsu: {
+        shortName: "KIT",
+        commandType: "KITSU",
+        profileUrl: "https://kitsu.io/users/",
+        usernameSelector: "#kitsuUserNameInput",
+        lastUpdateSelector: "#kitsuLastUpdated",
+        updateEvent: "kitsuLastUpdate update"
+    },
+    animeoshi: {
+        shortName: "OSH",
+        commandType: "ANIME_OSHI",
+        profileUrl: "https://animeoshi.com/profile/",
+        usernameSelector: "#animeOshiUserNameInput",
+        lastUpdateSelector: "#animeOshiLastUpdateDate",
+        updateEvent: "animeOshiLastUpdate update"
+    }
 };
-const usernameInputMap = {
-    anilist: $anilistUsername,
-    myanimelist: $malUsername,
-    kitsu: $kitsuUsername,
-    animeoshi: $animeoshiUsername
+const listStatuses = {
+    watching: { label: "W", title: "Watching", command: "watching", selector: "#includeWatchingCheckbox" },
+    completed: { label: "C", title: "Completed", command: "completed", selector: "#includeCompletedCheckbox" },
+    hold: { label: "H", title: "On hold", command: "on hold", selector: "#includeOnHoldCheckbox" },
+    dropped: { label: "D", title: "Dropped", command: "dropped", selector: "#includeDroppedCheckbox" },
+    planning: { label: "P", title: "Planning", command: "planning", selector: "#includePlanningCheckbox" }
+};
+const hotkeyActions = {
+    qllWindow: {
+        label: "Open This Window",
+        defaultBinding: { key: "Q", ctrl: false, alt: true, shift: false },
+        run: toggleWindow
+    },
+    animeListModal: {
+        label: "Open Anime List Modal",
+        run: openAnimeListSettings
+    },
+    removeList: {
+        label: "Remove List",
+        run: clearCurrentLists
+    }
 };
 
-// setup
+// Initialize once AMQ finishes loading
+function startScript() {
+    initializeState();
+    const loadingScreen = document.querySelector("#loadingScreen");
+    if (loadingScreen.classList.contains("hidden")) {
+        setup();
+        return;
+    }
+    const observer = new MutationObserver(() => {
+        if (!loadingScreen.classList.contains("hidden")) return;
+        observer.disconnect();
+        setup();
+    });
+    observer.observe(loadingScreen, { attributes: true, attributeFilter: ["class"] });
+}
+
+// Restore preferences and create runtime state before startup
+function initializeState() {
+    const settings = loadSettings();
+    savedLists = settings.savedLists;
+    selectedColor = settings.selectedColor;
+    autoUpdateOnLogin = settings.autoUpdateOnLogin;
+    hotkeyController = new HotkeyController({
+        actions: hotkeyActions,
+        savedBindings: settings.hotKeys,
+        onChange: saveSettings
+    });
+}
+
+// Setup
 function setup() {
-    new Listener("anime list update result", (data) => {
-        setTimeout(checkSelectedList, 1);
-        handleLoadListResult(data);
-    }).bindListener();
+    cacheGameControls();
+    createWindow();
+    createGameSettingsControls();
+    bindWindowControls();
+    bindGameListeners();
+    bindAnimeListInputs();
+    hotkeyController.renderTable(document.querySelector("#qllHotkeyTable tbody"));
+    hotkeyController.start();
+    updateSettingsControls();
+    renderSavedLists();
+    renderEditTable();
+    switchTab("qllUse");
+    applyStyles();
+    applySelectedColor();
+    if (autoUpdateOnLogin) updateCurrentList();
+    registerScriptInfo();
+}
 
+// Cache native controls only after AMQ has initialized them
+function cacheGameControls() {
+    for (const provider of Object.values(listProviders)) {
+        provider.$username = $(provider.usernameSelector);
+        provider.$lastUpdate = $(provider.lastUpdateSelector);
+    }
+    for (const status of Object.values(listStatuses)) {
+        status.$checkbox = $(status.selector);
+    }
+}
+
+// Create the window layout separately from its handlers
+function createWindow() {
     quickLoadListsWindow = new AMQWindow({
         id: "quickLoadListsWindow",
         title: "Quick Load Lists",
@@ -85,180 +167,254 @@ function setup() {
         height: "100%",
         scrollable: { x: false, y: true }
     });
+    quickLoadListsWindow.window.find(".modal-header").html(/*html*/`
+        <div class="qllHeaderRow">
+            <h2>Quick Load Lists</h2>
+            <div class="qllHeaderActions">
+                <button type="button" class="qllHeaderButton qllClearButton" data-action="clear"
+                    data-content="Clear current list">
+                    <i class="fa fa-trash" aria-hidden="true"></i>
+                </button>
+                <button type="button" class="qllHeaderButton" data-action="open-settings"
+                    data-content="Show anime list settings">
+                    <i class="fa fa-list-alt" aria-hidden="true"></i>
+                </button>
+                <button type="button" class="qllHeaderButton qllCloseButton" data-action="close">
+                    <i class="fa fa-times" aria-hidden="true"></i>
+                </button>
+            </div>
+        </div>
+        <nav id="qllTabContainer" class="tabContainer">
+            <button type="button" id="qllUseTab" class="tab clickAble" data-tab="qllUse"><span>Use</span></button>
+            <button type="button" id="qllEditTab" class="tab clickAble" data-tab="qllEdit"><span>Edit</span></button>
+            <button type="button" id="qllSettingsTab" class="tab clickAble" data-tab="qllSettings"><span>Settings</span></button>
+        </nav>
+    `);
+    quickLoadListsWindow.panels[0].panel.append(/*html*/`
+        <div id="qllUseContainer" class="tabSection" data-tab="qllUse">
+            <table id="qllTable">
+                <thead>
+                    <tr>
+                        <th scope="col" class="username">Username</th>
+                        <th scope="col" class="type">List</th>
+                        <th scope="col" class="status">Status</th>
+                        <th scope="col" class="comment">Comment</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <div id="qllEditContainer" class="tabSection" data-tab="qllEdit">
+            <div class="qllEditorToolbar">
+                <button type="button" class="btn btn-success" data-action="save-lists">Save</button>
+                <button type="button" class="btn btn-default" data-action="add-list">
+                    <i class="fa fa-plus" aria-hidden="true"></i>
+                </button>
+            </div>
+            <div id="qllEditTable"></div>
+        </div>
+        <div id="qllSettingsContainer" class="tabSection" data-tab="qllSettings">
+            <table id="qllHotkeyTable">
+                <thead><tr><th scope="col">Action</th><th scope="col">Keybind</th></tr></thead>
+                <tbody></tbody>
+            </table>
+            <div class="qllSettingsRow">
+                <label class="qllCheckboxLabel">
+                    <input id="qllAutoUpdateOnLogin" type="checkbox">
+                    Auto update current list on log in
+                </label>
+            </div>
+            <div class="qllSettingsRow">
+                <label for="qllSelectedColor">Selected Color:</label>
+                <input id="qllSelectedColor" type="color">
+            </div>
+            <div class="qllSettingsRow">
+                <button type="button" class="btn btn-default" data-action="import">Import</button>
+                <button type="button" class="btn btn-default" data-action="export">Export</button>
+                <input id="qllImportFile" type="file" accept=".json" hidden>
+            </div>
+        </div>
+    `);
+    $listBody = quickLoadListsWindow.window.find("#qllTable tbody");
+    $editTable = quickLoadListsWindow.window.find("#qllEditTable");
+    addHoverHelp(quickLoadListsWindow.window.find(".qllHeaderButton[data-content]"));
+}
 
-    $("#settingsAnimeListContainer > div > .row > .col-xs-6:eq(1)")
-        .append($("<div>", { style: "text-align: center; margin-top: 15px;" })
-            .append($("<label>", { text: "Quick Load Lists Script" }))
-            .append($("<div>")
-                .append($("<button>", { class: "btn btn-primary", text: "Open" })
-                    .on("click", () => {
-                        quickLoadListsWindow.open();
-                    }))
-                .append($("<button>", { class: "btn btn-danger", text: "Clear", style: "margin-left: 8px;" })
-                    .on("click", () => {
-                        removeAllLists();
-                        messageDisplayer.displayMessage("Current List Cleared");
-                    }))
-            )
-        );
-    quickLoadListsWindow.window.find(".modal-header").empty()
-        .append($("<i>", { class: "fa fa-times clickAble", "aria-hidden": "true", style: "font-size: 25px; top: 8px; right: 15px; position: absolute;" })
-            .on("click", () => {
-                quickLoadListsWindow.close();
-            }))
-        .append($("<i>", { class: "fa fa-list-alt clickAble", "aria-hidden": "true", style: "font-size: 22px; top: 11px; right: 42px; position: absolute;" })
-            .popover({
-                content: "Show anime list settings",
-                trigger: "hover",
-                placement: "bottom"
-            })
-            .on("click", () => {
-                $("#settingModal").modal("show");
-                options.selectTab("settingsAnimeListContainer", $("#smAnimeListTab"));
-            }))
-        .append($("<i>", { class: "fa fa-trash clickAble", "aria-hidden": "true", style: "font-size: 23px; top: 8px; right: 73px; position: absolute;" })
-            .popover({
-                content: "Clear current list",
-                trigger: "hover",
-                placement: "bottom"
-            })
-            .on("click", () => {
-                removeAllLists();
-                messageDisplayer.displayMessage("Current List Cleared");
-            }))
-        .append("<h2>Quick Load Lists</h2>")
-        .append($("<div>", { class: "tabContainer" })
-            .append($("<div>", { id: "qllUseTab", class: "tab clickAble" })
-                .append("<span>Use</span>")
-                .on("click", () => {
-                    switchTab("qllUse");
-                }))
-            .append($("<div>", { id: "qllEditTab", class: "tab clickAble" })
-                .append("<span>Edit</span>")
-                .on("click", () => {
-                    switchTab("qllEdit");
-                }))
-            .append($("<div>", { id: "qllSettingsTab", class: "tab clickAble" })
-                .append("<span>Settings</span>")
-                .on("click", () => {
-                    switchTab("qllSettings");
-                }))
-        );
-    quickLoadListsWindow.panels[0].panel
-        .append($("<div>", { id: "qllUseContainer", class: "tabSection" })
-            .append(`<table id="qllTable"><thead></thead><tbody></tbody></table>`)
-        )
-        .append($("<div>", { id: "qllEditContainer", class: "tabSection" })
-            .append($("<button>", { class: "btn btn-success", text: "Save", style: "margin: 5px 2px 2px 5px" })
-                .on("click", () => {
-                    saveEditTable();
-                    createListTable();
-                    saveSettings();
-                })
-            )
-            .append($("<button>", { class: "btn btn-default", style: "width: 34px; margin: 6px 2px 2px 2px; padding: 6px 0;" })
-                .append(`<i class="fa fa-plus" aria-hidden="true"></i>`)
-                .on("click", () => {
-                    createEditRow($("#qllEditTable"), "", "anilist", true, true, true, true, true, "");
-                })
-            )
-        )
-        .append($("<div>", { id: "qllSettingsContainer", class: "tabSection", style: "margin: 10px;" })
-            .append(`<table id="qllHotkeyTable"><thead><tr><th>Action</th><th>Keybind</th></tr></thead><tbody></tbody></table>`)
-            .append($("<div>", { style: "margin-top: 10px;" })
-                .append($("<span>", { text: "Auto update current list on log in:" }))
-                .append($("<div>", { class: "customCheckbox", style: "margin-left: 10px; vertical-align: middle;" })
-                    .append($("<input>", { id: "qllAutoUpdateOnLogin", type: "checkbox", style: "margin-left: 6px;" })
-                        .prop("checked", autoUpdateOnLogin)
-                        .on("change", function () {
-                            autoUpdateOnLogin = this.checked;
-                            saveSettings();
-                        })
-                    )
-                    .append(`<label for="qllAutoUpdateOnLogin"><i class="fa fa-check" aria-hidden="true"></i></label>`)
-                )
-            )
-            .append($("<div>", { style: "margin-top: 10px;" })
-                .append($("<span>", { text: "Selected Color:" }))
-                .append($("<input>", { id: "qllSelectedColor", type: "color", val: selectedColor })
-                    .on("change", function () {
-                        selectedColor = this.value;
-                        saveSettings();
-                        applyStyles();
-                    })
-                )
-            )
-            .append($("<div>", { style: "margin-top: 10px;" })
-                .append($("<label>", { class: "btn btn-default", text: "Import" })
-                    .append($("<input>", { type: "file", accept: ".json", style: "display: none;" })
-                        .on("change", function () {
-                            handleImport(this);
-                        })
-                    )
-                )
-                .append($("<button>", { class: "btn btn-default", text: "Export", style: "margin-left: 5px;" })
-                    .on("click", function () {
-                        handleExport();
-                    })
-                )
-            )
-        );
+// Show hints on hover and dismiss them before a click can act on the UI
+function addHoverHelp($controls, options = {}) {
+    return $controls.popover({
+        placement: "bottom",
+        container: "#gameContainer",
+        animation: false,
+        ...options,
+        trigger: "hover"
+    }).each(function () {
+        const $control = $(this);
+        // Use Bootstrap's hover exit to cancel any delayed show as well.
+        const dismiss = () => $control.triggerHandler("mouseleave.popover");
+        $control.on("mouseenter.amqHoverHelp", () => {
+            $control.attr("data-amq-hover-help-active", "");
+            document.addEventListener("click", dismiss, true);
+        });
+        $control.on("hide.bs.popover.amqHoverHelp", () => {
+            $control.removeAttr("data-amq-hover-help-active");
+            document.removeEventListener("click", dismiss, true);
+        });
+    });
+}
 
-    createHotkeyTable([
-        { action: "qllWindow", title: "Open This Window" },
-        { action: "animeListModal", title: "Open Anime List Modal" },
-        { action: "removeList", title: "Remove List" }
-    ]);
+// Dismiss active hints before their container is hidden
+function hideHoverHelp($container) {
+    $container.find("[data-amq-hover-help-active]").each(function () {
+        $(this).triggerHandler("mouseleave.popover");
+    });
+}
 
-    const hotkeyActions = {
-        qllWindow: () => {
-            quickLoadListsWindow.isVisible() ? quickLoadListsWindow.close() : quickLoadListsWindow.open();
-        },
-        animeListModal: () => {
-            $("#settingModal").modal("show");
-            options.selectTab("settingsAnimeListContainer", $("#smAnimeListTab"));
-        },
-        removeList: () => {
-            removeAllLists();
-            messageDisplayer.displayMessage("Current List Cleared");
-        }
-    };
-
-    document.addEventListener("keydown", (event) => {
-        const key = event.key.toUpperCase();
-        const ctrl = event.ctrlKey;
-        const alt = event.altKey;
-        const shift = event.shiftKey;
-        const match = (b) => {
-            if (!b.key) return false;
-            if (key !== b.key) return false;
-            if (ctrl !== b.ctrl) return false;
-            if (alt !== b.alt) return false;
-            if (shift !== b.shift) return false;
-            return true;
-        }
-        for (const [action, bind] of Object.entries(hotKeys)) {
-            if (match(bind)) {
-                event.preventDefault();
-                hotkeyActions[action]();
-            }
+// Add the existing open and clear actions to AMQ's list settings
+function createGameSettingsControls() {
+    const $controls = $(/*html*/`
+        <div id="qllGameSettingsControls">
+            <div class="qllGameSettingsTitle">Quick Load Lists Script</div>
+            <div class="qllGameSettingsActions">
+                <button type="button" class="btn btn-primary" data-action="open">Open</button>
+                <button type="button" class="btn btn-danger" data-action="clear">Clear</button>
+            </div>
+        </div>
+    `);
+    $controls.on("click", "button[data-action]", event => {
+        switch (event.currentTarget.dataset.action) {
+            case "open":
+                quickLoadListsWindow.open();
+                break;
+            case "clear":
+                clearCurrentLists();
+                break;
         }
     });
+    $("#settingsAnimeListContainer > div > .row > .col-xs-6:eq(1)").append($controls);
+    $("#optionListSettings").before(
+        $("<li>", { class: "clickAble", text: "Load Lists" })
+            .on("click", () => quickLoadListsWindow.open())
+    );
+}
 
-    options.$INCLUDE_WATCHING_CHECKBOX.on("click", checkSelectedList);
-    options.$INCLUDE_COMPLETED_CHECKBOX.on("click", checkSelectedList);
-    options.$INCLUDE_ON_HOLD_CHECKBOX.on("click", checkSelectedList);
-    options.$INCLUDE_DROPPED_CHECKBOX.on("click", checkSelectedList);
-    options.$INCLUDE_PLANNING_CHECKBOX.on("click", checkSelectedList);
+// Bind window actions once, including dynamically created list rows
+function bindWindowControls() {
+    const $root = quickLoadListsWindow.window;
+    $("#qllTabContainer").on("click", ".tab[data-tab]", event => {
+        switchTab(event.currentTarget.dataset.tab);
+    });
+    $root.on("click", "button[data-action]", event => {
+        switch (event.currentTarget.dataset.action) {
+            case "close":
+                closeWindow();
+                break;
+            case "open-settings":
+                openAnimeListSettings();
+                break;
+            case "clear":
+                clearCurrentLists();
+                break;
+            case "save-lists":
+                saveEditedLists();
+                break;
+            case "add-list":
+                $editTable.append(createEditRow(createEmptyList()));
+                break;
+            case "import":
+                $("#qllImportFile").trigger("click");
+                break;
+            case "export":
+                exportSettings();
+                break;
+        }
+    });
+    $listBody.on("click", ".qllLoadListButton", event => {
+        const list = $(event.currentTarget).closest(".qllRow").data("list");
+        loadList(list);
+    });
+    $editTable.on("click", "button[data-edit-action]", handleEditRowAction);
+    bindEditRowDragEvents();
+    $("#qllAutoUpdateOnLogin").on("change", function () {
+        autoUpdateOnLogin = this.checked;
+        saveSettings();
+    });
+    $("#qllSelectedColor").on("change", function () {
+        selectedColor = this.value;
+        applySelectedColor();
+        saveSettings();
+    });
+    $("#qllImportFile").on("change", function () {
+        importSettings(this);
+    });
+}
 
-    if (autoUpdateOnLogin) updateCurrentList();
-    $("#optionListSettings").before($("<li>", { class: "clickAble", text: "Load Lists" }).on("click", () => {
-        quickLoadListsWindow.open();
-    }));
-    switchTab("qllUse");
-    createListTable();
-    createEditTable();
-    applyStyles();
+// Track completed list updates and refresh after AMQ applies provider changes
+function bindGameListeners() {
+    bindGameListener("anime list update result", handleListUpdateResult);
+    for (const provider of Object.values(listProviders)) {
+        bindGameListener(provider.updateEvent, refreshListSelection, { afterClient: true });
+    }
+}
+
+// Refresh the list selection when native username or status inputs change
+function bindAnimeListInputs() {
+    for (const provider of Object.values(listProviders)) {
+        provider.$username.on("change", refreshListSelection);
+    }
+    for (const status of Object.values(listStatuses)) {
+        status.$checkbox.on("change", refreshListSelection);
+    }
+}
+
+// Bind a game event, optionally waiting for AMQ's synchronous handlers to finish
+function bindGameListener(eventName, handler, { afterClient = false } = {}) {
+    const callback = afterClient
+        ? data => queueMicrotask(() => handler(data))
+        : handler;
+
+    new Listener(eventName, callback).bindListener();
+}
+
+// Open or close the window without changing its selected tab
+function toggleWindow() {
+    quickLoadListsWindow.isVisible() ? closeWindow() : quickLoadListsWindow.open();
+}
+
+// Dismiss header hints when closing the window with a button or shortcut
+function closeWindow() {
+    hideHoverHelp(quickLoadListsWindow.window);
+    quickLoadListsWindow.close();
+}
+
+// Open the native list settings from either the header or a shortcut
+function openAnimeListSettings() {
+    $("#settingModal").modal("show");
+    options.selectTab("settingsAnimeListContainer", $("#smAnimeListTab"));
+}
+
+// Select a tab and show its matching section
+function switchTab(tabKey) {
+    const $tabRoot = $("#quickLoadListsWindow");
+    $tabRoot.find(".tab").removeClass("selected");
+    $tabRoot.find(".tabSection").hide();
+    $tabRoot.find(`.tab[data-tab="${tabKey}"]`).addClass("selected");
+    $tabRoot.find(`.tabSection[data-tab="${tabKey}"]`).show();
+}
+
+// Reflect loaded or imported preferences in their controls
+function updateSettingsControls() {
+    $("#qllSelectedColor").val(selectedColor);
+    $("#qllAutoUpdateOnLogin").prop("checked", autoUpdateOnLogin);
+}
+
+// Change the highlight without rebuilding the stylesheet
+function applySelectedColor() {
+    quickLoadListsWindow.window[0].style.setProperty("--qll-selected-color", selectedColor);
+}
+
+// Register script information for the installed userscripts menu
+function registerScriptInfo() {
     AMQ_addScriptData({
         name: "Quick Load Lists",
         author: "kempanator",
@@ -271,679 +427,742 @@ function setup() {
     });
 }
 
-// reset all tabs and switch to the inputted tab
-function switchTab(tab) {
-    const $w = $("#quickLoadListsWindow");
-    $w.find(".tab").removeClass("selected");
-    $w.find(".tabSection").hide();
-    $w.find(`#${tab}Tab`).addClass("selected");
-    $w.find(`#${tab}Container`).show();
+// Render saved entries without discarding a request that is still in flight
+function renderSavedLists() {
+    const rows = savedLists.map(createSavedListRow);
+    $listBody.empty().append(rows);
+    refreshLoadingIndicators();
+    refreshListSelection();
 }
 
-// prompt import method with SweetAlert modal
-function askImportMode() {
-    return Swal.fire({
+// Create a saved-list row using text setters for all user-provided values
+function createSavedListRow(list) {
+    const provider = listProviders[list.type];
+    const $row = $("<tr>", { class: "qllRow" }).data("list", list);
+    const $loadButton = $("<button>", {
+        type: "button",
+        class: "qllLoadListButton",
+        text: list.username
+    });
+    const $profileLink = $("<a>", {
+        href: provider.profileUrl + encodeURIComponent(list.username),
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: provider.shortName
+    });
+    const $statuses = $("<td>", { class: "status" });
+    for (const [key, status] of Object.entries(listStatuses)) {
+        $statuses.append(
+            $("<span>", { text: status.label, title: status.title })
+                .toggleClass("disabled", !list[key])
+        );
+    }
+    $row.append(
+        $("<td>", { class: "username" }).append($loadButton),
+        $("<td>", { class: "type" }).append($profileLink),
+        $statuses,
+        $("<td>", { class: "comment" }).append(
+            document.createTextNode(list.comment),
+            $("<i>", { "aria-hidden": "true", class: "fa fa-spinner fa-spin qllLoadingSpinner hidden" })
+        )
+    );
+    return $row;
+}
+
+// Rebuild editable rows after startup or an import
+function renderEditTable() {
+    $editTable.empty();
+    for (const list of savedLists) {
+        $editTable.append(createEditRow(list));
+    }
+}
+
+// Give a new draft the same included statuses as the original editor
+function createEmptyList() {
+    const list = { username: "", type: "anilist", comment: "" };
+    for (const key of Object.keys(listStatuses)) {
+        list[key] = true;
+    }
+    return list;
+}
+
+// Build one editor row from a single list object
+function createEditRow(list) {
+    const $row = $(/*html*/`
+        <div class="qllEditRow">
+            <span class="qllDragHandle" draggable="true" title="Drag to reorder">
+                <i class="fa fa-bars" aria-hidden="true"></i>
+            </span>
+            <input class="form-control username" type="text" placeholder="username">
+            <select class="form-control type"></select>
+            <div class="qllStatusButtons"></div>
+            <input class="form-control comment" type="text" placeholder="comment">
+            <button type="button" class="btn btn-danger delete" data-edit-action="delete">
+                <i class="fa fa-minus" aria-hidden="true"></i>
+            </button>
+        </div>
+    `);
+    $row.find(".username").val(list.username);
+    const $type = $row.find(".type");
+    for (const type of Object.keys(listProviders)) {
+        $type.append($("<option>", { value: type, text: type }));
+    }
+    $type.val(list.type);
+    $row.find(".comment").val(list.comment);
+    const $statuses = $row.find(".qllStatusButtons");
+    for (const [key, status] of Object.entries(listStatuses)) {
+        $statuses.append($("<button>", {
+            "type": "button",
+            "class": "btn btn-default status " + key,
+            "data-edit-action": "status",
+            "data-status": key,
+            "data-enabled": String(list[key]),
+            "title": status.title,
+            "text": status.label
+        }));
+    }
+    return $row;
+}
+
+// Reorder drafts with a drag handle while leaving form controls interactive
+function bindEditRowDragEvents() {
+    let drag = null;
+    $editTable.on("dragstart", ".qllDragHandle", event => {
+        const row = $(event.currentTarget).closest(".qllEditRow")[0];
+        drag = { row, nextSibling: row.nextSibling, dropped: false };
+        const transfer = event.originalEvent.dataTransfer;
+        transfer.effectAllowed = "move";
+        transfer.setData("text/plain", "quick-load-list");
+        transfer.setDragImage(row, 0, row.offsetHeight / 2);
+        row.classList.add("qllDragging");
+    });
+    $editTable.on("dragover", event => {
+        if (!drag) return;
+        event.preventDefault();
+        event.originalEvent.dataTransfer.dropEffect = "move";
+        const targetRow = $(event.target).closest(".qllEditRow")[0];
+        if (!targetRow || targetRow === drag.row) return;
+        const bounds = targetRow.getBoundingClientRect();
+        const belowMiddle = event.originalEvent.clientY > bounds.top + bounds.height / 2;
+        const insertBefore = belowMiddle ? targetRow.nextSibling : targetRow;
+        $editTable[0].insertBefore(drag.row, insertBefore);
+    });
+    $editTable.on("drop", event => {
+        if (!drag) return;
+        event.preventDefault();
+        drag.dropped = true;
+    });
+    $editTable.on("dragend", ".qllDragHandle", () => {
+        if (!drag.dropped) {
+            $editTable[0].insertBefore(drag.row, drag.nextSibling);
+        }
+        drag.row.classList.remove("qllDragging");
+        drag = null;
+    });
+}
+
+// Handle draft deletion and status changes without rebuilding the editor
+function handleEditRowAction(event) {
+    const button = event.currentTarget;
+    const $row = $(button).closest(".qllEditRow");
+    switch (button.dataset.editAction) {
+        case "delete":
+            $row.remove();
+            break;
+        case "status":
+            button.dataset.enabled = String(button.dataset.enabled !== "true");
+            break;
+    }
+}
+
+// Commit drafts while leaving the editable rows in their current order
+function saveEditedLists() {
+    savedLists = $editTable.children(".qllEditRow").toArray().map(row => {
+        const $row = $(row);
+        const list = {
+            username: $row.find(".username").val(),
+            type: $row.find(".type").val(),
+            comment: $row.find(".comment").val()
+        };
+        for (const key of Object.keys(listStatuses)) {
+            list[key] = $row.find("[data-status=" + key + "]").attr("data-enabled") === "true";
+        }
+        return list;
+    });
+    renderSavedLists();
+    saveSettings();
+}
+
+// Compare list identities and flags independently of their display comments
+function listsMatch(first, second) {
+    if (first.type !== second.type) return false;
+    if (first.username.trim().toLowerCase() !== second.username.trim().toLowerCase()) return false;
+    return Object.keys(listStatuses).every(key => first[key] === second[key]);
+}
+
+// Highlight every saved entry matching the current game settings
+function refreshListSelection() {
+    const statuses = {};
+    for (const [key, status] of Object.entries(listStatuses)) {
+        statuses[key] = status.$checkbox.prop("checked");
+    }
+    $listBody.children(".qllRow").each(function () {
+        const list = $(this).data("list");
+        const currentList = {
+            ...statuses,
+            type: list.type,
+            username: listProviders[list.type].$username.val()
+        };
+        $(this).toggleClass("selected", listsMatch(list, currentList));
+    });
+}
+
+// Send the same update command for loading, refreshing, or removing a provider list
+function sendListUpdate(type, username) {
+    socket.sendCommand({
+        type: "library",
+        command: "update anime list",
+        data: { newUsername: username, listType: listProviders[type].commandType }
+    });
+}
+
+// Keep a snapshot of the requested list until its result or timeout arrives
+function loadList(list) {
+    if (pendingListLoad || !list.username.trim()) return;
+    const request = { list: { ...list }, timeoutId: null };
+    pendingListLoad = request;
+    request.timeoutId = setTimeout(() => {
+        if (pendingListLoad !== request) return;
+        clearPendingListLoad();
+        messageDisplayer.displayMessage("List Update Timed Out");
+    }, listLoadTimeoutMs);
+    refreshLoadingIndicators();
+    sendListUpdate(list.type, list.username);
+}
+
+// Release the active request and return its saved list snapshot
+function clearPendingListLoad() {
+    if (!pendingListLoad) return null;
+    const request = pendingListLoad;
+    clearTimeout(request.timeoutId);
+    pendingListLoad = null;
+    refreshLoadingIndicators();
+    return request.list;
+}
+
+// Keep loading feedback attached to matching rows after table rebuilds
+function refreshLoadingIndicators() {
+    $listBody.children(".qllRow").each(function () {
+        const list = $(this).data("list");
+        const loading = pendingListLoad !== null && listsMatch(list, pendingListLoad.list);
+        $(this).find(".qllLoadingSpinner").toggleClass("hidden", !loading);
+    });
+}
+
+// Apply statuses and remove other lists only after a successful load
+function handleListUpdateResult(result) {
+    queueMicrotask(refreshListSelection);
+    // Removal replies share this event and must not finish a later load.
+    if (result.message === "setting_window.anime_list.update_messages.list_removed") return;
+    const list = clearPendingListLoad();
+    if (!list) return;
+    if (!result.success) {
+        messageDisplayer.displayMessage("Update Unsuccessful", localizationHandler.translate(result.message));
+        return;
+    }
+    listProviders[list.type].$username.val(list.username);
+    applyListStatuses(list);
+    for (const type of Object.keys(listProviders)) {
+        if (type !== list.type) removeProviderList(type);
+    }
+}
+
+// Remove a provider only when AMQ currently has an imported list for it
+function removeProviderList(type) {
+    const provider = listProviders[type];
+    if (!provider.$lastUpdate.text()) return;
+    provider.$username.val("");
+    sendListUpdate(type, "");
+}
+
+// Clear all active lists from any of the existing clear controls
+function clearCurrentLists() {
+    clearPendingListLoad();
+    for (const type of Object.keys(listProviders)) {
+        removeProviderList(type);
+    }
+    refreshListSelection();
+    messageDisplayer.displayMessage("Current List Cleared");
+}
+
+// Preserve the existing provider priority for automatic login refreshes
+function updateCurrentList() {
+    for (const [type, provider] of Object.entries(listProviders)) {
+        const username = provider.$username.val();
+        if (!username) continue;
+        sendListUpdate(type, username);
+        return;
+    }
+}
+
+// Send status changes only when their native checkboxes need updating
+function applyListStatuses(list) {
+    for (const [key, status] of Object.entries(listStatuses)) {
+        const enabled = list[key];
+        if (status.$checkbox.prop("checked") === enabled) continue;
+        status.$checkbox.prop("checked", enabled);
+        socket.sendCommand({
+            type: "settings",
+            command: "update use list entry " + status.command,
+            data: { on: enabled }
+        });
+    }
+}
+
+// Ask how an import should affect the existing lists and preferences
+async function askImportMode() {
+    const result = await Swal.fire({
         title: "Select Import Method",
         input: "select",
         inputOptions: {
-            1: "Append to current lists",
-            2: "Replace all lists",
-            3: "Replace lists & settings",
+            append: "Append to current lists",
+            replace: "Replace all lists",
+            restore: "Replace lists & settings"
         },
         inputPlaceholder: " ",
         showCancelButton: true,
         cancelButtonText: "Cancel",
         allowOutsideClick: true
-    }).then(res => res.value);
+    });
+    return result.value;
 }
 
-// handle settings file import
-async function handleImport(fileInput) {
-    if (!fileInput.files.length) return;
+// Reject malformed imports before any current lists or preferences are changed
+function validateImport(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.savedLists)) {
+        throw new Error("Expected an object containing savedLists.");
+    }
+    const imported = normalizeSettings(value);
+    if (imported.savedLists.length !== value.savedLists.length || imported.savedLists.some(list => !list.username)) {
+        throw new Error("Each list needs a username and a supported list provider.");
+    }
+    return imported;
+}
+
+// Save the selected import before changing live lists, preferences, or hotkeys
+async function importSettings(fileInput) {
+    const file = fileInput.files[0];
+    fileInput.value = "";
+    if (!file) return;
+
+    fileInput.disabled = true;
+    let imported;
+    let mode;
+    let settings;
     try {
-        const text = await fileInput.files[0].text();
-        const json = JSON.parse(text);
-        if (!Array.isArray(json.savedLists) || !json.savedLists.every(x => x.username && x.type)) {
-            throw new Error("Quick Load Lists: Incorrect json format");
-        }
-        const mode = await askImportMode();
+        imported = validateImport(JSON.parse(await file.text()));
+        mode = await askImportMode();
         if (!mode) return;
-        switch (mode) {
-            case "1":
-                savedLists = savedLists.concat(json.savedLists);
-                break;
-            case "2":
-                savedLists = json.savedLists;
-                break;
-            case "3":
-                savedLists = json.savedLists ?? [];
-                hotKeys = {
-                    qllWindow: loadHotkey("qllWindow", "Q", false, true, false, json),
-                    animeListModal: loadHotkey("animeListModal", "", false, false, false, json),
-                    removeList: loadHotkey("removeList", "", false, false, false, json),
-                }
-                selectedColor = json.selectedColor ?? "#4497ea";
-                autoUpdateOnLogin = json.autoUpdateOnLogin ?? false;
-                updateSettingsUI();
-                applyStyles();
-                break;
-        }
-        createListTable();
-        createEditTable();
-        saveSettings();
-        messageDisplayer.displayMessage(`Imported ${json.savedLists.length} list${json.savedLists.length === 1 ? "" : "s"}`);
+        settings = prepareListImport(imported, mode);
+        saveSettings(settings);
     }
     catch (error) {
-        console.error(error);
-        messageDisplayer.displayMessage("Upload Error");
+        console.error("Quick Load Lists: import failed", error);
+        messageDisplayer.displayMessage("Upload Error", error.message);
+        return;
     }
     finally {
-        fileInput.value = "";
+        fileInput.disabled = false;
     }
+
+    savedLists = settings.savedLists;
+    if (mode === "restore") {
+        selectedColor = settings.selectedColor;
+        autoUpdateOnLogin = settings.autoUpdateOnLogin;
+        hotkeyController.setBindings(settings.hotKeys);
+        updateSettingsControls();
+        applySelectedColor();
+    }
+    renderSavedLists();
+    renderEditTable();
+    const count = imported.savedLists.length;
+    messageDisplayer.displayMessage("Imported " + count + " list" + (count === 1 ? "" : "s"));
 }
 
-// handle settings file export
-function handleExport() {
+// Assemble the final settings using the lists and preferences at confirmation time
+function prepareListImport(imported, mode) {
+    const settings = getSettingsData();
+    settings.savedLists = mode === "append"
+        ? settings.savedLists.concat(imported.savedLists)
+        : imported.savedLists;
+    if (mode === "restore") {
+        settings.hotKeys = prepareImportedHotkeys(imported.hotKeys);
+        settings.selectedColor = imported.selectedColor;
+        settings.autoUpdateOnLogin = imported.autoUpdateOnLogin;
+    }
+    return settings;
+}
+
+// Prepare the same bindings that setBindings would apply after saving
+function prepareImportedHotkeys(value) {
+    const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    const bindings = {};
+    for (const [action, fallback] of Object.entries(hotkeyController.defaults)) {
+        bindings[action] = Object.hasOwn(imported, action)
+            ? HotkeyController.normalizeBinding(imported[action])
+            : fallback;
+    }
+    return bindings;
+}
+
+// Download the same settings payload used for local storage
+function exportSettings() {
     if (!savedLists.length) {
         messageDisplayer.displayMessage("Nothing to export");
         return;
     }
-    const settings = { savedLists, hotKeys, selectedColor, autoUpdateOnLogin };
-    const json = JSON.stringify(settings, null, 2);
+    downloadJson(getSettingsData(), "amq quick load lists backup.json", 2);
+}
+
+// Download JSON and release the temporary link and object URL
+function downloadJson(data, fileName, indent = 0) {
+    const json = JSON.stringify(data, null, indent);
     const blob = new Blob([json], { type: "application/json" });
+    const link = document.createElement("a");
     const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "amq quick load lists backup.json";
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-// shorten anime list type in the table
-function shortenListType(type) {
-    if (type === "anilist") return "ANI";
-    if (type === "myanimelist") return "MAL";
-    if (type === "kitsu") return "KIT";
-    if (type === "animeoshi") return "OSH";
-    return "";
-}
-
-// get the full URL for a given username and list type
-function getListURL(username, type) {
-    if (type === "anilist") return "https://anilist.co/user/" + username;
-    if (type === "myanimelist") return "https://myanimelist.net/profile/" + username;
-    if (type === "kitsu") return "https://kitsu.io/users/" + username;
-    if (type === "animeoshi") return "https://animeoshi.com/profile/" + username;
-    return "";
-}
-
-// clear in-flight list load UI state
-function clearLoadListActive() {
-    if (!loadListActive) return;
-    clearTimeout(loadListActive.timeoutId);
-    loadListActive.$row.find("i.fa-spinner").hide();
-    loadListActive = null;
-}
-
-// handle server response for a quick-load list request
-function handleLoadListResult(data) {
-    if (!loadListActive) return;
-    const { username, type, $row, watching, completed, hold, dropped, planning } = loadListActive;
-    clearTimeout(loadListActive.timeoutId);
-    loadListActive.$row.find("i.fa-spinner").hide();
-    loadListActive = null;
-    $("#qllTable .qllRow").removeClass("selected");
-    if (data.success) {
-        usernameInputMap[type].val(username);
-        setAllStatusCheckboxes(watching, completed, hold, dropped, planning);
-        $row.addClass("selected");
-    }
-    else {
-        messageDisplayer.displayMessage("Update Unsuccessful", data.message);
-        checkSelectedList();
-    }
-    if (type !== "anilist") removeAnilist();
-    if (type !== "myanimelist") removeMyanimelist();
-    if (type !== "kitsu") removeKitsu();
-    if (type !== "animeoshi") removeAnimeoshi();
-}
-
-// when you click a username in the table
-function loadList($row, username, type, watching, completed, hold, dropped, planning) {
-    if (loadListActive) return;
-    loadListActive = {
-        username,
-        type,
-        $row,
-        watching,
-        completed,
-        hold,
-        dropped,
-        planning,
-        timeoutId: setTimeout(() => {
-            if (!loadListActive) return;
-            messageDisplayer.displayMessage("List Update Timed Out");
-            clearLoadListActive();
-        }, 30000)
-    };
-    $row.find("i.fa-spinner").show();
-    socket.sendCommand({
-        type: "library",
-        command: "update anime list",
-        data: { newUsername: username, listType: listTypeMap[type] }
-    });
-}
-
-// remove anilist list
-function removeAnilist() {
-    if ($anilistLastUpdate.text()) {
-        $anilistUsername.val("");
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: "", listType: "ANILIST" }
-        });
-    }
-}
-
-// remove myanimelist list
-function removeMyanimelist() {
-    if ($malLastUpdate.text()) {
-        $malUsername.val("");
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: "", listType: "MAL" }
-        });
-    }
-}
-
-// remove kitsu list
-function removeKitsu() {
-    if ($kitsuLastUpdate.text()) {
-        $kitsuUsername.val("");
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: "", listType: "KITSU" }
-        });
-    }
-}
-
-// remove animeoshi list
-function removeAnimeoshi() {
-    if ($animeoshiLastUpdate.text()) {
-        $animeoshiUsername.val("");
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: "", listType: "ANIME_OSHI" }
-        });
-    }
-}
-
-// remove all lists
-function removeAllLists() {
-    $("#qllTable .qllRow").removeClass("selected");
-    clearLoadListActive();
-    removeAnilist();
-    removeMyanimelist();
-    removeKitsu();
-    removeAnimeoshi();
-}
-
-// check if your current list settings match any saved lists and mark the found list as selected
-function checkSelectedList() {
-    const $rows = $("#qllTable .qllRow").removeClass("selected");
-    if (!$rows.length) return;
-    const usernames = {
-        anilist: $anilistUsername.val().trim().toLowerCase(),
-        myanimelist: $malUsername.val().trim().toLowerCase(),
-        kitsu: $kitsuUsername.val().trim().toLowerCase(),
-        animeoshi: $animeoshiUsername.val().trim().toLowerCase()
-    };
-    const flags = {
-        watching: options.$INCLUDE_WATCHING_CHECKBOX.prop("checked"),
-        completed: options.$INCLUDE_COMPLETED_CHECKBOX.prop("checked"),
-        hold: options.$INCLUDE_ON_HOLD_CHECKBOX.prop("checked"),
-        dropped: options.$INCLUDE_DROPPED_CHECKBOX.prop("checked"),
-        planning: options.$INCLUDE_PLANNING_CHECKBOX.prop("checked")
-    };
-    savedLists.forEach((list, index) => {
-        const nameMatches = list.username.toLowerCase() === usernames[list.type];
-        const flagsMatch = Object.entries(flags).every(([key, val]) => list[key] === val);
-        if (nameMatches && flagsMatch) {
-            $rows.eq(index).addClass("selected");
-        }
-    });
-}
-
-// update the current list in your list settings
-function updateCurrentList() {
-    if ($anilistUsername.val()) {
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: $anilistUsername.val(), listType: "ANILIST" }
-        });
-    }
-    else if ($malUsername.val()) {
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: $malUsername.val(), listType: "MAL" }
-        });
-    }
-    else if ($kitsuUsername.val()) {
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: $kitsuUsername.val(), listType: "KITSU" }
-        });
-    }
-    else if ($animeoshiUsername.val()) {
-        socket.sendCommand({
-            type: "library",
-            command: "update anime list",
-            data: { newUsername: $animeoshiUsername.val(), listType: "ANIME_OSHI" }
-        });
-    }
-}
-
-// set the status of the Anime Lists checkbox and send the command to the server
-function setStatusCheckbox($checkbox, commandName, status) {
-    if ($checkbox.prop("checked") !== status) {
-        $checkbox.prop("checked", status);
-        socket.sendCommand({
-            type: "settings",
-            command: "update use list entry " + commandName,
-            data: { on: status }
-        });
-    }
-}
-
-// set the status of all checkboxes in Anime Lists
-function setAllStatusCheckboxes(watching, completed, hold, dropped, planning) {
-    setStatusCheckbox(options.$INCLUDE_WATCHING_CHECKBOX, "watching", watching);
-    setStatusCheckbox(options.$INCLUDE_COMPLETED_CHECKBOX, "completed", completed);
-    setStatusCheckbox(options.$INCLUDE_ON_HOLD_CHECKBOX, "on hold", hold);
-    setStatusCheckbox(options.$INCLUDE_DROPPED_CHECKBOX, "dropped", dropped);
-    setStatusCheckbox(options.$INCLUDE_PLANNING_CHECKBOX, "planning", planning);
-}
-
-// create the table that shows all saved lists
-function createListTable() {
-    clearLoadListActive();
-    const $tbody = $("#qllTable tbody").empty();
-    for (const list of savedLists) {
-        const { username, type, watching, completed, hold, dropped, planning, comment } = list;
-        const $row = $("<tr>", { class: "qllRow" })
-            .append($("<td>", { class: "username", text: username }).on("click", () => {
-                loadList($row, username, type, watching, completed, hold, dropped, planning);
-            }))
-            .append($("<td>", { class: "type" })
-                .append($("<a>", { href: getListURL(username, type), target: "_blank", rel: "noreferrer", text: shortenListType(type) }))
-            )
-            .append($("<td>", { class: "status" })
-                .append($("<span>", { text: "W" }).toggleClass("disabled", !watching))
-                .append($("<span>", { text: "C" }).toggleClass("disabled", !completed))
-                .append($("<span>", { text: "H" }).toggleClass("disabled", !hold))
-                .append($("<span>", { text: "D" }).toggleClass("disabled", !dropped))
-                .append($("<span>", { text: "P" }).toggleClass("disabled", !planning))
-            )
-            .append($("<td>", { class: "comment", text: comment })
-                .append($("<i>", { class: "fa fa-spinner fa-spin" }).hide())
-            );
-        $tbody.append($row);
-    };
-    checkSelectedList();
-}
-
-// create the table where you edit lists
-function createEditTable() {
-    $("#qllEditTable").remove();
-    const $table = $("<div>", { id: "qllEditTable" });
-    for (const list of savedLists) {
-        createEditRow($table, list.username, list.type, list.watching, list.completed, list.hold, list.dropped, list.planning, list.comment);
-    }
-    $("#qllEditContainer").append($table);
-}
-
-// create new row in list edit table
-function createEditRow($table, username, type, watching, completed, hold, dropped, planning, comment) {
-    // list row
-    const $row = $("<div>", { class: "qllEditRow" });
-
-    // move-up arrow
-    $("<i>", { class: "fa fa-chevron-up arrow clickAble", "aria-hidden": "true" })
-        .on("click", () => { $row.prev().insertAfter($row); })
-        .appendTo($row);
-
-    // move-down arrow
-    $("<i>", { class: "fa fa-chevron-down arrow clickAble", "aria-hidden": "true" })
-        .on("click", () => { $row.next().insertBefore($row); })
-        .appendTo($row);
-
-    // username input
-    $("<input>", { class: "form-control username", type: "text", placeholder: "username" })
-        .val(username)
-        .appendTo($row);
-
-    // list database select
-    $("<select>", { class: "form-control type" })
-        .append("<option>anilist</option>")
-        .append("<option>myanimelist</option>")
-        .append("<option>kitsu</option>")
-        .append("<option>animeoshi</option>")
-        .val(type)
-        .appendTo($row);
-
-    // watching button
-    $("<button>", { class: "btn btn-default status watching", text: "W" })
-        .attr("data-enabled", watching)
-        .on("click", function () {
-            const $btn = $(this);
-            $btn.attr("data-enabled", $btn.attr("data-enabled") !== "true");
-        })
-        .appendTo($row);
-
-    // completed button
-    $("<button>", { class: "btn btn-default status completed", text: "C" })
-        .attr("data-enabled", completed)
-        .on("click", function () {
-            const $btn = $(this);
-            $btn.attr("data-enabled", $btn.attr("data-enabled") !== "true");
-        })
-        .appendTo($row);
-
-    // hold button
-    $("<button>", { class: "btn btn-default status hold", text: "H" })
-        .attr("data-enabled", hold)
-        .on("click", function () {
-            const $btn = $(this);
-            $btn.attr("data-enabled", $btn.attr("data-enabled") !== "true");
-        })
-        .appendTo($row);
-
-    // dropped button
-    $("<button>", { class: "btn btn-default status dropped", text: "D" })
-        .attr("data-enabled", dropped)
-        .on("click", function () {
-            const $btn = $(this);
-            $btn.attr("data-enabled", $btn.attr("data-enabled") !== "true");
-        })
-        .appendTo($row);
-
-    // planning button
-    $("<button>", { class: "btn btn-default status planning", text: "P" })
-        .attr("data-enabled", planning)
-        .on("click", function () {
-            const $btn = $(this);
-            $btn.attr("data-enabled", $btn.attr("data-enabled") !== "true");
-        })
-        .appendTo($row);
-
-    // comment input
-    $("<input>", { class: "form-control comment", type: "text", placeholder: "comment" })
-        .val(comment)
-        .appendTo($row);
-
-    // delete button
-    $("<button>", { class: "btn btn-danger delete" })
-        .append($("<i>", { class: "fa fa-minus", "aria-hidden": "true" }))
-        .on("click", () => { $row.remove(); })
-        .appendTo($row);
-
-    $table.append($row);
-}
-
-// load hotkey from local storage, input optional default values
-function loadHotkey(action, key = "", ctrl = false, alt = false, shift = false, data) {
-    const item = data?.hotKeys?.[action] ?? saveData.hotKeys?.[action];
-    return {
-        key: (item?.key ?? key).toUpperCase(),
-        ctrl: item?.ctrl ?? item?.ctrlKey ?? ctrl,
-        alt: item?.alt ?? item?.altKey ?? alt,
-        shift: item?.shift ?? item?.shiftKey ?? shift
-    }
-}
-
-// create hotkey rows and add to table
-function createHotkeyTable(data) {
-    const $tbody = $("#qllHotkeyTable tbody");
-    for (const { action, title } of data) {
-        const $input = $("<input>", { type: "text", class: "hk-input", readonly: true, "data-action": action })
-            .val(bindingToText(hotKeys[action]))
-            .on("click", startHotkeyRecord);
-        $tbody.append($("<tr>")
-            .append($("<td>", { text: title }))
-            .append($("<td>").append($input)));
-    }
-}
-
-// begin hotkey capture on click
-function startHotkeyRecord() {
-    const $input = $(this);
-    if ($input.hasClass("recording")) return;
-    const action = $input.data("action");
-    const capture = (e) => {
-        e.stopImmediatePropagation();
-        e.preventDefault();
-        if (!e.key) return;
-        if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
-        if ((e.key === "Delete" || e.key === "Backspace" || e.key === "Escape") && !e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
-            hotKeys[action] = {
-                key: "",
-                ctrl: false,
-                alt: false,
-                shift: false
-            };
-        }
-        else {
-            hotKeys[action] = {
-                key: e.key.toUpperCase(),
-                ctrl: e.ctrlKey,
-                alt: e.altKey,
-                shift: e.shiftKey
-            };
-        }
-        saveSettings();
-        finish();
-    };
-    const finish = () => {
-        document.removeEventListener("keydown", capture, true);
-        $input.removeClass("recording").val(bindingToText(hotKeys[action])).off("blur", finish);
-    };
-    document.addEventListener("keydown", capture, true);
-    $input.addClass("recording").val("Press keys…").on("blur", finish);
-}
-
-// input hotKeys[action] and convert the data to a string for the input field
-function bindingToText(b) {
-    if (!b) return "";
-    const keys = [];
-    if (b.ctrl) keys.push("CTRL");
-    if (b.alt) keys.push("ALT");
-    if (b.shift) keys.push("SHIFT");
-    if (b.key) keys.push(b.key === " " ? "SPACE" : b.key);
-    return keys.join(" + ");
-}
-
-// update settings window inputs on import
-function updateSettingsUI() {
-    for (const action of Object.keys(hotKeys)) {
-        $(`#qllHotkeyTable input[data-action="${action}"]`).val(bindingToText(hotKeys[action]));
-    }
-    $("#qllSelectedColor").val(selectedColor);
-    $("#qllAutoUpdateOnLogin").prop("checked", autoUpdateOnLogin);
-}
-
-// save edit table
-function saveEditTable() {
-    savedLists = $("#qllEditTable .qllEditRow").toArray().map(row => {
-        const $row = $(row);
-        return {
-            username: $row.find(".username").val(),
-            type: $row.find(".type").val(),
-            watching: $row.find(".watching").attr("data-enabled") === "true",
-            completed: $row.find(".completed").attr("data-enabled") === "true",
-            hold: $row.find(".hold").attr("data-enabled") === "true",
-            dropped: $row.find(".dropped").attr("data-enabled") === "true",
-            planning: $row.find(".planning").attr("data-enabled") === "true",
-            comment: $row.find(".comment").val()
-        };
-    });
-}
-
-// validate json data in local storage
-function validateLocalStorage(item) {
     try {
-        const json = JSON.parse(localStorage.getItem(item));
-        if (!json || typeof json !== "object") return {};
-        return json;
+        link.href = url;
+        link.download = fileName;
+        link.hidden = true;
+        document.body.appendChild(link);
+        link.click();
+    }
+    finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+}
+
+// Read a JSON object from localStorage, returning an empty object if invalid
+function readStorageObject(key) {
+    let value;
+    try {
+        value = JSON.parse(localStorage.getItem(key));
     }
     catch {
         return {};
     }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return value;
 }
 
-// save settings
-function saveSettings() {
-    localStorage.setItem("quickLoadLists", JSON.stringify({
-        savedLists,
-        hotKeys,
-        selectedColor,
-        autoUpdateOnLogin
-    }));
+// Load preferences using the same normalization as file imports
+function loadSettings() {
+    return normalizeSettings(readStorageObject(storageKey));
 }
 
-// apply styles
+// Repair saved fields without changing any runtime globals
+function normalizeSettings(value) {
+    const settings = {
+        selectedColor: "#4497ea",
+        autoUpdateOnLogin: false,
+        savedLists: []
+    };
+    if (typeof value.selectedColor === "string") settings.selectedColor = value.selectedColor;
+    if (typeof value.autoUpdateOnLogin === "boolean") settings.autoUpdateOnLogin = value.autoUpdateOnLogin;
+    if (Array.isArray(value.savedLists)) {
+        for (const entry of value.savedLists) {
+            const list = normalizeSavedList(entry);
+            if (list) settings.savedLists.push(list);
+        }
+    }
+    settings.hotKeys = value.hotKeys;
+    return settings;
+}
+
+// Keep known providers, string fields, and boolean status flags
+function normalizeSavedList(value) {
+    if (!value || typeof value.username !== "string") return null;
+    if (typeof value.type !== "string" || !Object.hasOwn(listProviders, value.type)) return null;
+    const list = {
+        username: value.username,
+        type: value.type,
+        comment: typeof value.comment === "string" ? value.comment : ""
+    };
+    for (const key of Object.keys(listStatuses)) {
+        list[key] = value[key] === true;
+    }
+    return list;
+}
+
+// Collect the individual persisted globals for storage and exports
+function getSettingsData() {
+    return { savedLists, hotKeys: hotkeyController.bindings, selectedColor, autoUpdateOnLogin };
+}
+
+// Save the current settings or a prepared backup before applying it
+function saveSettings(settings = getSettingsData()) {
+    localStorage.setItem(storageKey, JSON.stringify(settings));
+}
+
+// Keep layout rules scoped to this script and dynamic color in one CSS variable
 function applyStyles() {
-    let css = /*css*/ `
+    const css = /*css*/ `
         #quickLoadListsWindow .modal-header {
-            padding: 0;
             height: 74px;
+            padding: 0;
+        }
+        #quickLoadListsWindow .qllHeaderRow {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            height: 45px;
+            padding: 0 15px 0 10px;
         }
         #quickLoadListsWindow .modal-header h2 {
+            margin: 0;
             font-size: 22px;
             text-align: left;
-            height: 45px;
-            margin: 0;
-            padding: 10px;
-            display: block;
         }
-        #quickLoadListsWindow .modal-header .tabContainer {
+        #quickLoadListsWindow .qllHeaderActions {
+            display: flex;
+            flex: none;
+            align-items: center;
+            gap: 8px;
+            margin-left: auto;
+        }
+        #quickLoadListsWindow .qllHeaderButton,
+        #quickLoadListsWindow .qllLoadListButton {
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+        }
+        #quickLoadListsWindow .qllHeaderButton {
+            font-size: 22px;
+            line-height: 1;
+        }
+        #quickLoadListsWindow .qllClearButton {
+            font-size: 23px;
+        }
+        #quickLoadListsWindow .qllCloseButton {
+            font-size: 25px;
+        }
+        #quickLoadListsWindow .qllHeaderButton:hover {
+            opacity: 0.7;
+        }
+        #quickLoadListsWindow .tabContainer {
             border-bottom: none;
         }
-        #quickLoadListsWindow .modal-header .tabContainer .tab::before {
+        #quickLoadListsWindow .tabContainer > button.tab {
+            background: transparent;
+            border: 0;
+            padding-left: 0;
+        }
+        #quickLoadListsWindow .tabContainer > button.tab:first-child {
+            padding-left: 20px;
+        }
+        #quickLoadListsWindow .tabContainer .tab::before {
             box-shadow: none;
         }
-        #quickLoadListsWindow .modal-header i.fa:hover {
-            opacity: .7;
+        #qllGameSettingsControls {
+            margin-top: 15px;
+            text-align: center;
+        }
+        #qllGameSettingsControls .qllGameSettingsTitle {
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+        #qllGameSettingsControls .qllGameSettingsActions {
+            display: flex;
+            justify-content: center;
+            gap: 8px;
         }
         #qllTable {
             margin-top: 8px;
         }
         #qllTable .qllRow {
             height: 18px;
+            white-space: nowrap;
+        }
+        #qllTable th,
+        #qllTable td {
+            padding: 0;
             line-height: normal;
+            vertical-align: middle;
+        }
+        #qllTable th {
+            padding-bottom: 5px;
+            font-weight: bold;
+        }
+        #qllTable .qllLoadListButton {
+            text-align: left;
             white-space: nowrap;
         }
         #qllTable .username {
             padding-left: 10px;
-            cursor: pointer;
         }
-        #qllTable .username:hover {
-            text-shadow: 0 0 5px ${selectedColor};
+        #qllTable .qllLoadListButton:hover {
+            text-shadow: 0 0 5px var(--qll-selected-color);
         }
         #qllTable .qllRow.selected .username {
-            color: ${selectedColor};
+            color: var(--qll-selected-color);
         }
         #qllTable .type {
-            font-weight: bold;
             padding-left: 15px;
+            font-weight: bold;
+            white-space: nowrap;
         }
         #qllTable .status {
             padding-left: 10px;
+            white-space: nowrap;
         }
         #qllTable .status span {
-            font-weight: bold;
             padding-left: 5px;
+            font-weight: bold;
         }
         #qllTable .comment {
             padding-left: 15px;
         }
-        #qllTable i.fa-spinner {
+        #qllTable .qllLoadingSpinner {
             margin-left: 10px;
         }
+        #qllEditContainer {
+            padding: 6px;
+        }
+        #quickLoadListsWindow .qllEditorToolbar {
+            display: flex;
+            gap: 4px;
+            margin-bottom: 8px;
+        }
+        #qllEditTable {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
         #qllEditTable .qllEditRow {
-            margin: 4px;
-            clear: both;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px;
         }
-        #qllEditTable i.arrow {
-            padding: 0 4px;
-        }
-        #qllEditTable i.arrow:hover {
-            opacity: .7;
-        }
-        #qllEditTable input.username {
-            color: black;
-            width: 120px;
-            margin: 0 2px;
-            padding: 6px 8px;
-            display: inline-block;
-        }
-        #qllEditTable select.type {
-            color: black;
-            width: 120px;
-            margin: 0 2px;
-            padding: 6px 4px;
-            display: inline-block;
-        }
-        #qllEditTable input.comment {
-            color: black;
-            width: 200px;
-            margin: 0 2px;
-            padding: 6px 8px;
-            display: inline-block;
+        #qllEditTable .qllStatusButtons {
+            display: flex;
+            flex: none;
+            gap: 4px;
         }
         #qllEditTable button {
+            margin: 0;
+        }
+        #qllEditTable .qllDragHandle {
+            flex: none;
+            padding: 7px 8px;
+            font-size: 20px;
+            line-height: 1;
+            cursor: grab;
+            user-select: none;
+        }
+        #qllEditTable .qllDragHandle:hover,
+        #qllEditTable .qllDragging {
+            opacity: 0.7;
+        }
+        #qllEditTable .qllDragHandle:active {
+            cursor: grabbing;
+        }
+        #qllEditTable input,
+        #qllEditTable select {
             display: inline-block;
-            margin: 0 2px;
-            vertical-align: baseline;
+            color: black;
+        }
+        #qllEditTable input.username {
+            flex: 1 1 120px;
+            width: 120px;
+            min-width: 100px;
+            padding: 6px 8px;
+        }
+        #qllEditTable select.type {
+            flex: 0 0 125px;
+            width: 125px;
+            padding: 6px 4px;
+        }
+        #qllEditTable input.comment {
+            flex: 2 1 180px;
+            width: 180px;
+            min-width: 120px;
+            padding: 6px 8px;
         }
         #qllEditTable button.status {
             width: 30px;
             padding: 6px 0;
         }
+        #qllEditTable button.status[data-enabled="false"] {
+            opacity: 0.5;
+        }
         #qllEditTable button.delete {
             width: 34px;
             padding: 6px 0;
         }
-        #qllEditTable button.status[data-enabled="false"] {
-            opacity: .5;
+        #qllSettingsContainer {
+            padding: 10px;
+        }
+        #quickLoadListsWindow .qllSettingsRow {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin-top: 10px;
+        }
+        #quickLoadListsWindow .qllSettingsRow label {
+            margin: 0;
+            font-weight: normal;
+        }
+        #quickLoadListsWindow .qllCheckboxLabel {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+        }
+        #qllAutoUpdateOnLogin {
+            width: 15px;
+            height: 15px;
+            margin: 0;
+        }
+        #qllSelectedColor {
+            width: 60px;
+            color: black;
+        }
+        #qllImportFile {
+            display: none;
         }
         #qllHotkeyTable th {
-            font-weight: bold;
             padding: 0 20px 5px 0;
+            font-weight: bold;
         }
         #qllHotkeyTable td {
             padding: 2px 20px 2px 0;
         }
-        #qllHotkeyTable input.hk-input {
+        #qllHotkeyTable button.hk-clear {
+            margin-left: 6px;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            box-shadow: none;
+            color: inherit;
+            cursor: pointer;
+        }
+        #qllHotkeyTable button.hk-clear:hover {
+            opacity: 0.7;
+        }
+        #qllHotkeyTable button.hk-input {
             width: 200px;
             color: black;
             cursor: pointer;
             user-select: none;
         }
-        #qllSelectedColor {
-            width: 60px;
-            margin-left: 10px;
-            display: inline-block;
-            vertical-align: middle;
+        #qllHotkeyTable button.hk-input.unset {
+            color: gray;
         }
     `;
     let style = document.getElementById("quickLoadListsStyle");
@@ -957,3 +1176,225 @@ function applyStyles() {
         document.head.appendChild(style);
     }
 }
+
+
+// Manage hotkey bindings, recording, and settings editor.
+class HotkeyController {
+    static bindingTypes = { key: "string", ctrl: "boolean", alt: "boolean", shift: "boolean" };
+
+    static normalizeKey(key) {
+        const uppercase = key.toUpperCase();
+        if ([...key].length === 1 && [...uppercase].length !== 1) return key;
+        return uppercase;
+    }
+
+    // Keep valid fields and silently replace invalid values with defaults.
+    static normalizeBinding(value, fallback = { key: "", ctrl: false, alt: false, shift: false }) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+            return { ...fallback };
+        }
+
+        const binding = {};
+        for (const [field, type] of Object.entries(HotkeyController.bindingTypes)) {
+            const savedValue = value[field];
+            if (typeof savedValue !== type) {
+                binding[field] = fallback[field];
+                continue;
+            }
+            binding[field] = field === "key" ? HotkeyController.normalizeKey(savedValue) : savedValue;
+        }
+        return binding;
+    }
+
+    // Restore known actions and discard unrecognized saved entries.
+    static normalizeBindings(value, defaults) {
+        const bindings = {};
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+            value = {};
+        }
+        for (const [action, fallback] of Object.entries(defaults)) {
+            bindings[action] = HotkeyController.normalizeBinding(value[action], fallback);
+        }
+        return bindings;
+    }
+
+    static getDefaults(actions) {
+        const defaults = {};
+        for (const [action, definition] of Object.entries(actions)) {
+            defaults[action] = HotkeyController.normalizeBinding(definition.defaultBinding);
+        }
+        return defaults;
+    }
+
+    constructor({ actions, savedBindings, onChange }) {
+        this.actions = actions;
+        this.entries = Object.entries(actions);
+        this.onChange = onChange;
+        this.defaults = HotkeyController.getDefaults(actions);
+        this.editors = new Map();
+        this.recording = null;
+
+        this.bindings = HotkeyController.normalizeBindings(savedBindings, this.defaults);
+    }
+
+    formatBinding(binding) {
+        if (!binding.key) return "";
+        const parts = [];
+        if (binding.ctrl) parts.push("CTRL");
+        if (binding.alt) parts.push("ALT");
+        if (binding.shift) parts.push("SHIFT");
+        parts.push(binding.key === " " ? "SPACE" : binding.key);
+        return parts.join(" + ");
+    }
+
+    isSupportedEvent(event) {
+        if (!event.key || event.metaKey || event.isComposing || event.getModifierState("AltGraph")) return false;
+        const key = HotkeyController.normalizeKey(event.key);
+        return !["SHIFT", "CONTROL", "ALT", "META", "ALTGRAPH", "DEAD", "PROCESS", "UNIDENTIFIED"].includes(key);
+    }
+
+    start() {
+        document.addEventListener("keydown", this.handleKeydown);
+    }
+
+    destroy() {
+        this.cancelRecording();
+        document.removeEventListener("keydown", this.handleKeydown);
+        this.editors.clear();
+    }
+
+    setBindings(value) {
+        const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+        this.stopRecording();
+
+        for (const [action] of this.entries) {
+            this.bindings[action] = Object.hasOwn(imported, action)
+                ? HotkeyController.normalizeBinding(imported[action])
+                : { ...this.defaults[action] };
+        }
+        this.refreshEditors();
+    }
+
+    handleKeydown = event => {
+        if (this.recording || !this.isSupportedEvent(event)) return;
+        const key = HotkeyController.normalizeKey(event.key);
+
+        // All matches intentionally run, including while typing and on repeated keydowns.
+        for (const [action, definition] of this.entries) {
+            const binding = this.bindings[action];
+            if (!binding.key || binding.key !== key) continue;
+            if (binding.ctrl !== event.ctrlKey) continue;
+            if (binding.alt !== event.altKey) continue;
+            if (binding.shift !== event.shiftKey) continue;
+            if (definition.enabled && !definition.enabled()) continue;
+
+            event.preventDefault();
+            definition.run();
+        }
+    };
+
+    refreshEditors() {
+        for (const [action, editor] of this.editors) {
+            const text = this.formatBinding(this.bindings[action]);
+            editor.button.textContent = text || "—";
+            editor.button.classList.remove("recording");
+            editor.button.classList.toggle("unset", !this.bindings[action].key);
+            editor.clear.hidden = !this.bindings[action].key;
+        }
+    }
+
+    stopRecording() {
+        if (!this.recording) return false;
+        document.removeEventListener("keydown", this.captureKeydown, true);
+        this.recording.button.removeEventListener("blur", this.cancelRecording);
+        window.removeEventListener("blur", this.cancelRecording);
+        this.recording = null;
+        return true;
+    }
+
+    cancelRecording = () => {
+        if (this.stopRecording()) this.refreshEditors();
+    };
+
+    commitBinding(action, binding) {
+        this.stopRecording();
+        this.bindings[action] = binding;
+        this.refreshEditors();
+        this.onChange();
+    }
+
+    captureKeydown = event => {
+        event.stopImmediatePropagation();
+        if (event.isComposing) return;
+        event.preventDefault();
+
+        const unmodified = !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
+        if (unmodified && event.key === "Escape") {
+            this.cancelRecording();
+            return;
+        }
+        if (unmodified && ["Delete", "Backspace"].includes(event.key)) {
+            this.commitBinding(this.recording.action, HotkeyController.normalizeBinding());
+            return;
+        }
+        if (!this.isSupportedEvent(event)) return;
+
+        this.commitBinding(this.recording.action, {
+            key: HotkeyController.normalizeKey(event.key),
+            ctrl: event.ctrlKey,
+            alt: event.altKey,
+            shift: event.shiftKey
+        });
+    };
+
+    startRecording(action) {
+        this.cancelRecording();
+        const editor = this.editors.get(action);
+        this.recording = { action, button: editor.button };
+        editor.button.focus();
+        editor.button.classList.remove("unset");
+        editor.button.classList.add("recording");
+        editor.button.textContent = "Press keys…";
+        editor.button.addEventListener("blur", this.cancelRecording);
+        window.addEventListener("blur", this.cancelRecording);
+        document.addEventListener("keydown", this.captureKeydown, true);
+    }
+
+    renderTable(tbody) {
+        this.stopRecording();
+        this.editors.clear();
+        tbody.replaceChildren();
+
+        for (const [action, definition] of this.entries) {
+            const row = document.createElement("tr");
+            const label = document.createElement("td");
+            label.textContent = definition.label;
+            const controls = document.createElement("td");
+
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "hk-input";
+            button.dataset.hotkeyAction = action;
+            button.addEventListener("click", () => this.startRecording(action));
+
+            const clear = document.createElement("button");
+            clear.type = "button";
+            clear.className = "hk-clear";
+            clear.title = "Clear shortcut";
+            clear.addEventListener("click", () => this.commitBinding(action, HotkeyController.normalizeBinding()));
+
+            const icon = document.createElement("i");
+            icon.className = "fa fa-trash";
+            icon.setAttribute("aria-hidden", "true");
+            clear.append(icon);
+
+            controls.append(button, clear);
+            row.append(label, controls);
+            tbody.append(row);
+            this.editors.set(action, { button, clear });
+        }
+        this.refreshEditors();
+    }
+}
+
+startScript();
