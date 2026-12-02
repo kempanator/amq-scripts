@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Show All Song Links
 // @namespace    https://github.com/kempanator
-// @version      0.12
+// @version      0.13
 // @description  Show all song links in the song info container
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -13,18 +13,13 @@
 
 "use strict";
 if (typeof Listener === "undefined") return;
-const loadInterval = setInterval(() => {
-    if (document.querySelector("#loadingScreen.hidden")) {
-        clearInterval(loadInterval);
-        setup();
-    }
-}, 500);
 
 const LISTS = [
-    { label: "ANI", key: "aniListId", url: "https://anilist.co/anime/" },
-    { label: "KIT", key: "kitsuId", url: "https://kitsu.io/anime/" },
-    { label: "MAL", key: "malId", url: "https://myanimelist.net/anime/" },
-    { label: "ANN", key: "annId", url: "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=" },
+    { label: "ANI", name: "AniList", key: "aniListId", urlPrefix: "https://anilist.co/anime/", enabledByDefault: true },
+    { label: "KIT", name: "Kitsu", key: "kitsuId", urlPrefix: "https://kitsu.io/anime/", enabledByDefault: true },
+    { label: "MAL", name: "MAL", key: "malId", urlPrefix: "https://myanimelist.net/anime/", enabledByDefault: true },
+    { label: "ANN", name: "ANN", key: "annId", urlPrefix: "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=", enabledByDefault: true },
+    { label: "OSH", name: "Oshi", key: "oshiUrl", urlPrefix: "", enabledByDefault: false },
 ];
 const SONG_LINKS = [
     { label: "720", key: "720" },
@@ -32,23 +27,31 @@ const SONG_LINKS = [
     { label: "MP3", key: "0" },
 ];
 let $qpSongInfoLinkRow;
+let enabledAnimeLinks;
 
+// Initialize once AMQ finishes loading
+function startScript() {
+    const loadingScreen = document.querySelector("#loadingScreen");
+    if (loadingScreen.classList.contains("hidden")) {
+        setup();
+        return;
+    }
+    const observer = new MutationObserver(() => {
+        if (!loadingScreen.classList.contains("hidden")) return;
+        observer.disconnect();
+        setup();
+    });
+    observer.observe(loadingScreen, { attributes: true, attributeFilter: ["class"] });
+}
+
+// Restore preferences before mounting the settings and binding quiz results
 function setup() {
+    enabledAnimeLinks = loadSettings();
     $qpSongInfoLinkRow = $("#qpSongInfoLinkRow");
-    new Listener("answer results", (data) => {
-        setTimeout(() => {
-            const $b = $("<b>");
-            for (const item of LISTS) {
-                $b.append(buildLink(getListSiteUrl(data, item.key, item.url), item.label));
-            }
-            $b.append("<br>");
-            for (const item of SONG_LINKS) {
-                $b.append(buildLink(getSongUrl(data, item.key), item.label));
-            }
-            $qpSongInfoLinkRow.find("b").remove();
-            $qpSongInfoLinkRow.prepend($b);
-        }, 0);
-    }).bindListener();
+    createGraphicsSettings();
+    bindSettingsControls();
+    updateSettingsControls();
+    bindGameListener("answer results", updateSongLinks, { afterClient: true });
 
     applyStyles();
     AMQ_addScriptData({
@@ -58,23 +61,148 @@ function setup() {
         link: "https://github.com/kempanator/amq-scripts/raw/main/amqShowAllSongLinks.user.js",
         description: `
             <p>Show all song links in the song info container</p>
+            <p>Choose anime links in Settings → Graphics → Show All Song Links</p>
         `
     });
 }
 
-// get list site url
-function getListSiteUrl(data, type, url) {
-    const id = data.songInfo?.siteIds?.[type];
-    if (!id) return "";
-    return url + id;
+// Add a collapsed Graphics section with one checkbox per anime site
+function createGraphicsSettings() {
+    const $content = createGraphicsSettingsSection("sasl", "Show All Song Links");
+    const $options = $("<div>", { class: "amqScriptGraphicsOptions" }).appendTo($content);
+    for (const site of LISTS) {
+        const id = "sasl" + site.label + "Checkbox";
+        $options.append(/*html*/`
+            <div class="amqScriptGraphicsOption">
+                <div class="customCheckbox">
+                    <input type="checkbox" id="${id}" data-setting="${site.key}">
+                    <label for="${id}"><i class="fa fa-check" aria-hidden="true"></i></label>
+                </div>
+                <label for="${id}">${site.name}</label>
+            </div>
+        `);
+    }
 }
 
-// get song url from answer results data, handle bad data
-function getSongUrl(data, type) {
-    const url = data.songInfo?.videoTargetMap?.catbox?.[type] ?? data.songInfo?.videoTargetMap?.openingsmoe?.[type];
-    if (!url) return "";
-    if (url.startsWith("http")) return url;
-    return videoResolver.formatUrl(url);
+// Mount a collapsed Graphics section and return its content container
+function createGraphicsSettingsSection(prefix, title) {
+    const $section = $(/*html*/`
+        <div class="row amqScriptGraphicsSection ${prefix}GraphicsSettings">
+            <div id="${prefix}Settings" class="col-xs-12">
+                <h3 id="${prefix}SettingsTitle" class="amqScriptGraphicsTitle clickAble">
+                    ${title} <i class="fa fa-fw fa-caret-right" aria-hidden="true"></i>
+                </h3>
+                <div id="${prefix}SettingsContent" class="amqScriptGraphicsContent"></div>
+            </div>
+        </div>
+    `);
+    const $content = $section.find(".amqScriptGraphicsContent").hide();
+    $section.find(".amqScriptGraphicsTitle").on("click", event => {
+        $(event.currentTarget).children("i").toggleClass("fa-caret-down fa-caret-right");
+        $content.stop(true, true).slideToggle(150);
+    });
+    $("#settingsGraphicContainer").append($section);
+    return $content;
+}
+
+// Save link visibility changes and update the current result
+function bindSettingsControls() {
+    $("#saslSettings").on("change", "input[data-setting]", function () {
+        const site = this.dataset.setting;
+        if (this.checked) enabledAnimeLinks.add(site);
+        else enabledAnimeLinks.delete(site);
+        saveSettings();
+        updateAnimeLinkVisibility();
+    });
+}
+
+// Reflect the current anime link preferences in their controls
+function updateSettingsControls() {
+    $("#saslSettings input[data-setting]").each(function () {
+        this.checked = enabledAnimeLinks.has(this.dataset.setting);
+    });
+}
+
+// Restore the enabled sites, using defaults when no valid list is stored
+function loadSettings() {
+    let savedLinks;
+    try {
+        savedLinks = JSON.parse(localStorage.getItem("showAllSongLinks"));
+    }
+    catch {
+        savedLinks = null;
+    }
+    if (!Array.isArray(savedLinks)) {
+        return new Set(LISTS.filter(site => site.enabledByDefault).map(site => site.key));
+    }
+    return new Set(savedLinks.filter(key => LISTS.some(site => site.key === key)));
+}
+
+// Save the selected anime sites for the next session
+function saveSettings() {
+    localStorage.setItem("showAllSongLinks", JSON.stringify([...enabledAnimeLinks]));
+}
+
+// Replace the native link group after AMQ reveals the song
+function updateSongLinks(data) {
+    const $animeLinks = $("<span>", { class: "saslAnimeLinks" });
+    for (const site of LISTS) {
+        const url = getAnimeLinkUrl(data.songInfo?.siteIds, site);
+        $animeLinks.append(buildLink(url, site.label).attr("data-site", site.key));
+    }
+    $animeLinks.append("<br>");
+    const $links = $("<b>").append($animeLinks);
+    for (const item of SONG_LINKS) {
+        const target = getSongMediaTarget(data.songInfo?.videoTargetMap, item.key);
+        $links.append(buildLink(resolveSongMediaUrl(target), item.label));
+    }
+    $qpSongInfoLinkRow.find("b").remove();
+    $qpSongInfoLinkRow.prepend($links);
+    updateAnimeLinkVisibility();
+}
+
+// Apply visibility to the current result and remove the extra line if every site is off
+function updateAnimeLinkVisibility() {
+    const $animeLinks = $qpSongInfoLinkRow.find(".saslAnimeLinks");
+    $animeLinks.children("a").each(function () {
+        $(this).toggle(enabledAnimeLinks.has(this.dataset.site));
+    });
+    $animeLinks.toggle(enabledAnimeLinks.size > 0);
+}
+
+// Bind a game event, optionally waiting for AMQ's synchronous handlers to finish
+function bindGameListener(eventName, handler, { afterClient = false } = {}) {
+    const callback = afterClient
+        ? data => queueMicrotask(() => handler(data))
+        : handler;
+
+    new Listener(eventName, callback).bindListener();
+}
+
+// Resolve a site ID or use the full AnimeOshi URL supplied by AMQ
+function getAnimeLinkUrl(siteIds, site) {
+    const value = siteIds?.[site.key];
+    if (!value) return "";
+    if (site.urlPrefix) return site.urlPrefix + value;
+    return typeof value === "string" && /^https?:\/\//i.test(value) ? value : "";
+}
+
+// Prefer Catbox and use Openings.moe when that quality is missing
+function getSongMediaTarget(videoTargetMap, quality) {
+    for (const host of ["catbox", "openingsmoe"]) {
+        const target = videoTargetMap?.[host]?.[quality];
+        if (typeof target === "string" && target.trim()) {
+            return target.trim();
+        }
+    }
+    return null;
+}
+
+// Resolve AMQ filenames through the game's video resolver
+function resolveSongMediaUrl(target) {
+    if (!target) return "";
+    if (/^https?:\/\//i.test(target)) return target;
+    return videoResolver.formatUrl(target);
 }
 
 // build link element in song info box
@@ -84,7 +212,37 @@ function buildLink(url, text) {
 
 // apply styles
 function applyStyles() {
-    let css = /*css*/ `
+    const css = /*css*/ `
+        #settingsGraphicContainer .amqScriptGraphicsSection {
+            padding-top: 10px;
+        }
+        #settingsGraphicContainer .amqScriptGraphicsTitle {
+            margin: 0;
+            padding: 0;
+            font-size: 16px;
+            font-weight: bold;
+            text-align: center;
+            cursor: pointer;
+        }
+        #settingsGraphicContainer .amqScriptGraphicsContent {
+            margin: 0;
+            padding: 5px 0 0;
+        }
+        .amqScriptGraphicsOptions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 16px;
+        }
+        .amqScriptGraphicsOption {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .amqScriptGraphicsOption > label {
+            margin: 0;
+            font-weight: normal;
+            cursor: pointer;
+        }
         #qpSongInfoLinkRow b a {
             margin: 0 3px;
         }
@@ -103,3 +261,5 @@ function applyStyles() {
         document.head.appendChild(style);
     }
 }
+
+startScript();
