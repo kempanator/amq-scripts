@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Mega Commands
 // @namespace    https://github.com/kempanator
-// @version      0.185
+// @version      0.186
 // @description  Commands for AMQ Chat
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -2341,11 +2341,19 @@ const commandRegistry = [
     },
     {
         aliases: ["password", "pw"],
-        description: "Reveal private room password.",
-        usage: ["/password"],
+        description: "Show the room password or set it as host.",
+        usage: ["/password", "/password [new password]"],
         run(context) {
-            const { reply } = context;
-            reply(`password: ${hostModal.$passwordInput.val()}`);
+            if (!context.args.length) return context.reply(`password: ${hostModal.$passwordInput.val()}`);
+            if (!lobby.inLobby || !lobby.isHost || lobby.soloMode) {
+                return context.local("You must host a multiplayer lobby to change its password.");
+            }
+            const password = context.argsText.trimEnd();
+            const maxLength = hostModal.$passwordInput.prop("maxLength");
+            if (/[\r\n]/.test(password) || password.length > maxLength) {
+                return context.local(`Use a single-line password of up to ${maxLength} characters.`);
+            }
+            return changeGameSettings({ privateRoom: true, password });
         },
     },
     {
@@ -3455,6 +3463,7 @@ function setup() {
     bindVideoEndEvents();
     setupHotkeys();
     installRoomActionHooks();
+    refreshHighlightColors();
     bindGameListeners();
     bindQuizUiEvents();
     observeProfileButtons();
@@ -5933,78 +5942,50 @@ function readTimeInputMs($input, limit = 2, options) {
     return parseTimeListMs(value || "0", limit, options);
 }
 
-// === Command window and Active-tab controls ===
+// === Command window and tab controls ===
 
-// Build the command window, bind its controls, and apply its styles
+// Mount the Commands modal and initialize its tabs and gear-menu entry
 function createCommandWindow() {
-    $("#gameContainer").append($(commandWindowTemplate()));
-    $("#mcSettingsModal").on("show.bs.modal", () => refreshActiveRows("noAfkKick", false));
-    $("#mcSettingsModal").on("hide.bs.modal", event => hideHoverHelp($(event.currentTarget)));
+    const $modal = $(commandWindowTemplate()).appendTo("#gameContainer");
+    $modal
+        .on("click", "#mcTabContainer .tab[data-tab]", ({ currentTarget }) => switchTab(currentTarget.dataset.tab))
+        .on("show.bs.modal", () => refreshActiveRows("noAfkKick", false))
+        .on("shown.bs.modal", refreshReorderWindow)
+        .on("hide.bs.modal", () => {
+            hideHoverHelp($modal);
+            clearStoragePreviews();
+        });
 
-    $("#mcTabContainer").on("click", ".tab[data-tab]", event => {
-        switchTab(event.currentTarget.dataset.tab);
-    });
     switchTab("mcDocumentation");
-
     buildActiveTab();
-
     hotkeyController.renderTable(document.querySelector("#mcHotkeyTable tbody"));
-
-    createAlertTable([
-        { action: "hiddenPlayers", title: "Hidden Players", id: "mcAlertHiddenPlayers", popout: true, chat: true, console: true },
-        { action: "nameChange", title: "Name Change", id: "mcAlertNameChange", popout: true, chat: true, console: true },
-        { action: "onlineFriends", title: "Online Friends", id: "mcAlertOnlineFriends", popout: true, chat: true, console: true },
-        { action: "offlineFriends", title: "Offline Friends", id: "mcAlertOfflineFriends", popout: true, chat: true, console: true },
-        { action: "serverStatus", title: "Server Status", id: "mcAlertServerStatus", popout: true, chat: true, console: true },
-        { action: "donation", title: "Donation", id: "mcAlertDonation", popout: false, chat: true, console: true },
-        { action: "rankedStarting", title: "Ranked Starting", id: "mcAlertRankedStarting", popout: false, chat: true, console: true },
-        { action: "quizStart", title: "Quiz Start", id: "mcAlertQuizStart", popout: false, chat: false, console: true },
-        { action: "quizEnd", title: "Quiz End", id: "mcAlertQuizEnd", popout: false, chat: false, console: true },
-        { action: "chat", title: "Chat", id: "mcAlertChat", popout: false, chat: false, console: true },
-        { action: "dm", title: "DM", id: "mcAlertDM", popout: false, chat: false, console: true },
-        { action: "newVersion", title: "New Version", id: "mcAlertNewVersion", popout: true, chat: false, console: true },
-    ]);
-
+    buildAlertsTab();
     buildPersistTab();
-    bindStorageControls();
+    bindStorageTab();
+    bindInfoTab();
 
-    $("#mcCommandPrefixInput").val(commandPrefix).on("change", function () {
-        const option = $(this).val().trim();
-        if (!validCommandPrefix(option)) {
-            $(this).val(commandPrefix);
-            sendSystemMessage("Use a command prefix of 1–2 non-whitespace characters.");
-            return;
-        }
-        commandPrefix = option;
-        saveSettings();
-    });
-    $("#mcMalClientIdInput").val(malClientId).on("change", function () {
-        malClientId = $(this).val().trim();
-        saveSettings();
-    });
-    $("#mcDropdownInSpecCheckbox").prop("checked", dropdownInSpec).on("click", () => {
-        dropdownInSpec = !dropdownInSpec;
-        saveSettings();
-        sendSystemMessage(`drop down in spec ${dropdownInSpec ? "enabled" : "disabled"}`);
-    });
-    $("#mcProfileButtonsCheckbox").prop("checked", enableAllProfileButtons).on("click", () => {
-        enableAllProfileButtons = !enableAllProfileButtons;
-        saveSettings();
-        sendSystemMessage(`profile buttons ${enableAllProfileButtons ? "are now clickable" : "have default behavior"}`);
-    });
-    $("#mcSelfDMCheckbox").prop("checked", selfDM).on("click", () => {
-        selfDM = !selfDM;
-        saveSettings();
-        sendSystemMessage(`open self dm on log in: ${selfDM ? "enabled" : "disabled"}`);
-    });
-
-    $("#optionListSettings").before($("<li>", { id: "mcGearMenuCommands", class: "clickAble", text: "Commands" }).on("click", () => {
-        $("#mcSettingsModal").modal("show");
-    }));
+    $("<li>", { id: "mcGearMenuCommands", class: "clickAble", text: "Commands" })
+        .on("click", () => $modal.modal("show"))
+        .insertBefore("#optionListSettings");
     setupReorderWindow();
-
-    refreshHighlightColors();
     applyStyles();
+}
+
+// Show the selected tab and refresh controls that depend on current game or storage state
+function switchTab(tabKey) {
+    const $modal = $("#mcSettingsModal");
+    const $tabs = $modal.find("#mcTabContainer .tab");
+    if (tabKey !== "mcStorage" && $tabs.filter('.selected[data-tab="mcStorage"]').length) {
+        clearStoragePreviews();
+    }
+
+    const selected = `[data-tab="${tabKey}"]`;
+    $tabs.removeClass("selected").filter(selected).addClass("selected");
+    $modal.find(".tabSection").hide().filter(selected).show();
+
+    if (tabKey === "mcActive") refreshActiveRows("noAfkKick", false);
+    if (tabKey === "mcOrder") refreshReorderWindow();
+    if (tabKey === "mcStorage") createLocalStorageList();
 }
 
 // Keep the modal markup together while its event bindings remain independently readable
@@ -6047,8 +6028,8 @@ function commandWindowTemplate() {
                             <span class="h5"><i class="fa fa-info-circle" aria-hidden="true"></i></span>
                         </button>
                     </div>
-                    <div class="modal-body" style="overflow-y: auto; max-height: calc(100vh - 150px);">
-                        <div id="mcDocumentationContainer" class="tabSection" data-tab="mcDocumentation" style="height: 500px; margin-top: 10px;">
+                    <div class="modal-body">
+                        <div id="mcDocumentationContainer" class="tabSection" data-tab="mcDocumentation" style="margin-top: 10px;">
                             <pre>${helpText}</pre>
                         </div>
                         <div id="mcActiveContainer" class="tabSection" data-tab="mcActive" style="margin: 10px 0;"></div>
@@ -6064,7 +6045,10 @@ function commandWindowTemplate() {
                                 </tbody>
                             </table>
                         </div>
-                        <div id="mcAlertsContainer" class="tabSection" data-tab="mcAlerts" style="margin: 10px 0;">
+                        <div id="mcAlertsContainer" class="tabSection" data-tab="mcAlerts">
+                            <div class="mcAlertsToolbar">
+                                <button type="button" id="mcAlertsResetButton" class="btn btn-default btn-sm" title="Restore the default alert settings">Reset to defaults</button>
+                            </div>
                             <table id="mcAlertsTable">
                                 <thead>
                                     <tr>
@@ -6110,14 +6094,23 @@ function commandWindowTemplate() {
                         <div id="mcPersistContainer" class="tabSection" data-tab="mcPersist" style="margin: 10px 0;">
                             <div class="mcPersistToolbar">
                                 <p>Choose which settings to remember after reloading AMQ.</p>
-                                <button type="button" id="mcPersistResetButton" class="btn btn-default btn-sm">Reset to defaults</button>
+                                <button type="button" id="mcPersistResetButton" class="btn btn-default btn-sm" title="Restore the default persistence preferences">Reset to defaults</button>
                             </div>
                             <div id="mcPersistOptions"></div>
                         </div>
-                        <div id="mcStorageContainer" class="tabSection" data-tab="mcStorage" style="margin: 10px 0;">
-                            <h4 class="text-center">Local Storage</h4>
-                            <div style="margin: 10px 0"><button id="mcLocalStorageImportButton" style="color: black; margin-right: 10px;">Import</button><button id="mcLocalStorageExportButton" style="color: black; margin-right: 10px;">Export</button><button id="mcLocalStorageClearButton" style="color: black;">Clear</button></div>
-                            <input id="mcLocalStorageImportFile" type="file" accept=".json" tabindex="-1" style="display: none;">
+                        <div id="mcStorageContainer" class="tabSection" data-tab="mcStorage">
+                            <div class="mcStorageToolbar">
+                                <div>
+                                    <h4>Local Storage</h4>
+                                    <div id="mcStorageSummary"></div>
+                                </div>
+                                <div class="mcStorageActions">
+                                    <button type="button" id="mcLocalStorageImportButton" class="btn btn-default btn-sm" title="Import local storage from a JSON backup">Import</button>
+                                    <button type="button" id="mcLocalStorageExportButton" class="btn btn-default btn-sm" title="Export local storage to a JSON backup">Export</button>
+                                    <button type="button" id="mcLocalStorageClearButton" class="btn btn-default btn-sm" title="Clear AMQ local storage for all scripts">Clear all</button>
+                                </div>
+                            </div>
+                            <input id="mcLocalStorageImportFile" type="file" accept=".json" hidden>
                             <ul id="mcStorageList"></ul>
                         </div>
                         <div id="mcInfoContainer" class="tabSection" data-tab="mcInfo" style="text-align: center; margin: 20px 0;">
@@ -6128,10 +6121,24 @@ function commandWindowTemplate() {
                             <div style="margin-top: 10px;"><span style="margin-right: 10px;">Command Prefix:</span><input id="mcCommandPrefixInput" type="text" maxlength="2" style="width: 30px; color: black;"></div>
                             <div style="margin-top: 10px;"><span style="margin-right: 10px;">MAL Client ID:</span><input id="mcMalClientIdInput" type="text" style="width: 300px; color: black;"></div>
                             <h4 style="margin-top: 20px;">Other</h4>
-                            <div class="customCheckbox"><input type="checkbox" id="mcDropdownInSpecCheckbox"><label for="mcDropdownInSpecCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div><span style="margin: 0 10px 0 3px; vertical-align: 5px;">Dropdown in spectator</span>
-                            <div class="customCheckbox"><input type="checkbox" id="mcProfileButtonsCheckbox"><label for="mcProfileButtonsCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div><span style="margin: 0 10px 0 3px; vertical-align: 5px;">All profile buttons</span>
-                            <div class="customCheckbox"><input type="checkbox" id="mcSelfDMCheckbox"><label for="mcSelfDMCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div><span style="margin: 0 10px 0 3px; vertical-align: 5px;">Open self DM</span>
-                            <div class="customCheckbox"><input type="checkbox" id="mcPrintLootCheckbox"><label for="mcPrintLootCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div><span style="margin: 0 0 0 3px; vertical-align: 5px;">Print loot</span>
+                            <div class="mcInfoOptions">
+                                <label class="mcCheckboxOption" data-content="Use the anime title dropdown while spectating a quiz.">
+                                    <input type="checkbox" id="mcDropdownInSpecCheckbox">
+                                    Dropdown in spectator
+                                </label>
+                                <label class="mcCheckboxOption" data-content="Enable buttons in a player profile that are normally disabled.">
+                                    <input type="checkbox" id="mcProfileButtonsCheckbox">
+                                    All profile buttons
+                                </label>
+                                <label class="mcCheckboxOption" data-content="Open a direct message with yourself when you log in.">
+                                    <input type="checkbox" id="mcSelfDMCheckbox">
+                                    Open self DM
+                                </label>
+                                <label class="mcCheckboxOption" data-content="Show your collected Battle Royale loot in chat after the collection phase.">
+                                    <input type="checkbox" id="mcPrintLootCheckbox">
+                                    Print loot
+                                </label>
+                            </div>
                         </div>
                     </div>
                     <div class="modal-footer">
@@ -6143,11 +6150,51 @@ function commandWindowTemplate() {
     `;
 }
 
+// Bind the Info tab to the command prefix, API client ID, and miscellaneous settings
+function bindInfoTab() {
+    addHoverHelp($("#mcInfoContainer .mcCheckboxOption"), { container: "body" });
+
+    $("#mcCommandPrefixInput").val(commandPrefix).on("change", ({ currentTarget: input }) => {
+        const prefix = input.value.trim();
+        if (!validCommandPrefix(prefix)) {
+            input.value = commandPrefix;
+            sendSystemMessage("Use a command prefix of 1–2 non-whitespace characters.");
+            return;
+        }
+        commandPrefix = prefix;
+        saveSettings();
+    });
+    $("#mcMalClientIdInput").val(malClientId).on("change", ({ currentTarget }) => {
+        malClientId = currentTarget.value.trim();
+        saveSettings();
+    });
+    $("#mcDropdownInSpecCheckbox").prop("checked", dropdownInSpec).on("change", ({ currentTarget }) => {
+        dropdownInSpec = currentTarget.checked;
+        saveSettings();
+        sendSystemMessage(`drop down in spec ${dropdownInSpec ? "enabled" : "disabled"}`);
+    });
+    $("#mcProfileButtonsCheckbox").prop("checked", enableAllProfileButtons).on("change", ({ currentTarget }) => {
+        enableAllProfileButtons = currentTarget.checked;
+        saveSettings();
+        sendSystemMessage(`profile buttons ${enableAllProfileButtons ? "are now clickable" : "have default behavior"}`);
+    });
+    $("#mcSelfDMCheckbox").prop("checked", selfDM).on("change", ({ currentTarget }) => {
+        selfDM = currentTarget.checked;
+        saveSettings();
+        sendSystemMessage(`open self dm on log in: ${selfDM ? "enabled" : "disabled"}`);
+    });
+    $("#mcPrintLootCheckbox").prop("checked", printLoot).on("change", ({ currentTarget }) => {
+        printLoot = currentTarget.checked;
+        saveSettings();
+        sendSystemMessage(`print loot ${printLoot ? "enabled" : "disabled"}`);
+    });
+}
+
 // Show a checkbox for every setting supported by /persist
 function buildPersistTab() {
     const $options = $("#mcPersistOptions");
     $options.html(Object.entries(commandPersist).map(([name, enabled]) => /*html*/`
-        <label class="mcPersistOption">
+        <label class="mcCheckboxOption">
             <input type="checkbox" id="mcPersist-${name}" name="${name}" ${enabled ? "checked" : ""}>
             ${name}
         </label>
@@ -6175,7 +6222,7 @@ function resetCommandPersistence() {
 }
 
 // Keep storage import, export, deletion, and confirmation behavior in one place
-function bindStorageControls() {
+function bindStorageTab() {
     $("#mcLocalStorageImportFile").on("change", async function () {
         const file = this.files?.[0];
         this.value = "";
@@ -6195,9 +6242,7 @@ function bindStorageControls() {
         $("#mcLocalStorageImportFile").click();
     });
 
-    $("#mcLocalStorageExportButton").on("click", () => {
-        exportLocalStorage();
-    });
+    $("#mcLocalStorageExportButton").on("click", exportLocalStorage);
 
     $("#mcLocalStorageClearButton").on("click", () => {
         messageDisplayer.displayOption(
@@ -6213,13 +6258,57 @@ function bindStorageControls() {
         );
     });
 
-    $("#mcStorageList").on("click", ".toggle", function () {
-        $(this).toggleClass("fa-caret-right fa-caret-down").parent().find("pre").toggle();
-    }).on("click", ".delete", function () {
-        const key = $(this).parent().data("key");
-        localStorage.removeItem(key);
-        createLocalStorageList();
-    });
+    $("#mcStorageList")
+        .on("click", ".mcStorageToggle", event => {
+            const $button = $(event.currentTarget);
+            const $item = $button.closest("li");
+            const $preview = $item.children("pre");
+            const opening = $preview.prop("hidden");
+            if (opening) {
+                const value = localStorage.getItem($item.attr("data-key")) ?? "";
+                try { $preview.text(JSON.stringify(JSON.parse(value), null, 2)); }
+                catch { $preview.text(value); }
+            }
+            else {
+                $preview.empty();
+            }
+            $preview.prop("hidden", !opening);
+            $button.children("i").toggleClass("fa-caret-right", !opening).toggleClass("fa-caret-down", opening);
+        })
+        .on("click", ".mcStorageDelete", event => {
+            const key = $(event.currentTarget).closest("li").attr("data-key");
+            localStorage.removeItem(key);
+            createLocalStorageList();
+        });
+}
+
+// List local storage keys and value sizes, with previews loaded on demand
+function createLocalStorageList() {
+    const $list = $("#mcStorageList").empty();
+    const keys = Object.keys(localStorage).sort((a, b) => a.localeCompare(b));
+    const encoder = new TextEncoder();
+    let totalBytes = 0;
+    for (const key of keys) {
+        const bytes = encoder.encode(localStorage.getItem(key) ?? "").length;
+        totalBytes += bytes;
+
+        const $toggle = $("<button>", { type: "button", class: "mcStorageToggle" }).append(
+            $("<i>", { class: "fa fa-caret-right", "aria-hidden": "true" }),
+            $("<span>", { class: "mcStorageKey", text: key || "(empty key)" })
+        );
+        const $size = $("<span>", { class: "mcStorageSize", text: bytes.toLocaleString() + " bytes" });
+        const $delete = $("<button>", { type: "button", class: "btn btn-default btn-xs mcStorageDelete", title: "Delete " + (key || "empty key") })
+            .append($("<i>", { class: "fa fa-trash", "aria-hidden": "true" }));
+        const $row = $("<div>", { class: "mcStorageRow" }).append($toggle, $size, $delete);
+        $list.append($("<li>", { "data-key": key }).append($row, $("<pre>", { hidden: true })));
+    }
+    $("#mcStorageSummary").text(`${keys.length.toLocaleString()} item${keys.length === 1 ? "" : "s"} - ${totalBytes.toLocaleString()} bytes`);
+}
+
+// Release preview text whenever the Storage tab or window closes
+function clearStoragePreviews() {
+    $("#mcStorageList pre:not([hidden])").prop("hidden", true).empty();
+    $("#mcStorageList .mcStorageToggle > .fa-caret-down").removeClass("fa-caret-down").addClass("fa-caret-right");
 }
 
 // Define the complete Active-tab layout and row order separately from command behavior
@@ -6694,62 +6783,61 @@ function refreshActiveRows(name, renderInputs = true) {
     }
 }
 
-// Create alert element rows in mc settings
-function createAlertTable(data) {
-    const $tbody = $("#mcAlertsTable tbody");
-    for (const { action, title, id, popout, chat, console } of data) {
-        const $tr = $("<tr>")
-            .append($("<td>", { text: title }))
-            .append($("<td>", { style: "text-align: center;" }))
-            .append($("<td>", { style: "text-align: center;" }))
-            .append($("<td>", { style: "text-align: center;" }));
-        if (popout) {
-            $("<div>", { class: "customCheckbox" })
-                .append($("<input>", { id: id + "PopoutCheckbox", type: "checkbox" })
-                    .attr({ "data-action": action, "data-delivery": "popout" })
-                    .prop("checked", alerts[action].popout)
-                    .on("click", () => {
-                        alerts[action].popout = !alerts[action].popout;
-                        saveSettings();
-                    }))
-                .append(`<label for="${id}PopoutCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label>`)
-                .appendTo($tr.find("td:eq(1)"));
-        }
-        if (chat) {
-            $("<div>", { class: "customCheckbox" })
-                .append($("<input>", { type: "checkbox", id: id + "ChatCheckbox" })
-                    .attr({ "data-action": action, "data-delivery": "chat" })
-                    .prop("checked", alerts[action].chat)
-                    .on("click", () => {
-                        alerts[action].chat = !alerts[action].chat;
-                        saveSettings();
-                    }))
-                .append(`<label for="${id}ChatCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label>`)
-                .appendTo($tr.find("td:eq(2)"));
-        }
-        if (console) {
-            $("<div>", { class: "customCheckbox" })
-                .append($("<input>", { type: "checkbox", id: id + "ConsoleCheckbox" })
-                    .attr({ "data-action": action, "data-delivery": "console" })
-                    .prop("checked", alerts[action].console)
-                    .on("click", () => {
-                        alerts[action].console = !alerts[action].console;
-                        saveSettings();
-                    }))
-                .append(`<label for="${id}ConsoleCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label>`)
-                .appendTo($tr.find("td:eq(3)"));
-        }
-        $tbody.append($tr);
-    }
+// Build the available alert checkboxes and bind them to the saved delivery settings
+function buildAlertsTab() {
+    const columns = { popout: "Popout", chat: "Chat", console: "Console" };
+    const rows = [
+        ["hiddenPlayers", "Hidden Players", "mcAlertHiddenPlayers", ["popout", "chat", "console"]],
+        ["nameChange", "Name Change", "mcAlertNameChange", ["popout", "chat", "console"]],
+        ["onlineFriends", "Online Friends", "mcAlertOnlineFriends", ["popout", "chat", "console"]],
+        ["offlineFriends", "Offline Friends", "mcAlertOfflineFriends", ["popout", "chat", "console"]],
+        ["serverStatus", "Server Status", "mcAlertServerStatus", ["popout", "chat", "console"]],
+        ["donation", "Donation", "mcAlertDonation", ["chat", "console"]],
+        ["rankedStarting", "Ranked Starting", "mcAlertRankedStarting", ["chat", "console"]],
+        ["quizStart", "Quiz Start", "mcAlertQuizStart", ["console"]],
+        ["quizEnd", "Quiz End", "mcAlertQuizEnd", ["console"]],
+        ["chat", "Chat", "mcAlertChat", ["console"]],
+        ["dm", "DM", "mcAlertDM", ["console"]],
+        ["newVersion", "New Version", "mcAlertNewVersion", ["popout", "console"]],
+    ];
+    const markup = rows.map(([action, title, id, available]) => {
+        const cells = Object.entries(columns).map(([delivery, suffix]) => {
+            if (!available.includes(delivery)) return "<td></td>";
+
+            const checkboxId = id + suffix + "Checkbox";
+            return /*html*/`
+                <td>
+                    <div class="customCheckbox">
+                        <input type="checkbox" id="${checkboxId}" data-action="${action}" data-delivery="${delivery}">
+                        <label for="${checkboxId}"><i class="fa fa-check" aria-hidden="true"></i></label>
+                    </div>
+                </td>
+            `;
+        });
+        return `<tr><td>${title}</td>${cells.join("")}</tr>`;
+    }).join("");
+
+    $("#mcAlertsTable tbody").html(markup).on("change", "input", ({ currentTarget }) => {
+        const { action, delivery } = currentTarget.dataset;
+        alerts[action][delivery] = currentTarget.checked;
+        saveSettings();
+    });
+    $("#mcAlertsResetButton").on("click", resetAlerts);
+    updateAlertCheckboxes();
 }
 
-// Update all alert checkboxes in mc settings
+// Restore this script's alert defaults and sync the checkboxes
+function resetAlerts() {
+    alerts = structuredClone(storedSettingSchema.alerts.default);
+    updateAlertCheckboxes();
+    saveSettings();
+}
+
+// Sync the visible alert controls after a reset or a chat command
 function updateAlertCheckboxes() {
-    for (const action of Object.keys(alerts)) {
-        for (const delivery of Object.keys(alerts[action])) {
-            const checked = alerts[action][delivery];
-            $(`#mcAlertsTable input[data-action=${action}][data-delivery=${delivery}]`).prop("checked", checked);
-        }
+    for (const checkbox of document.querySelectorAll("#mcAlertsTable input")) {
+        const { action, delivery } = checkbox.dataset;
+        checkbox.checked = alerts[action][delivery];
     }
 }
 
@@ -7103,42 +7191,6 @@ function setupReorderWindow() {
         bindReorderEditorControls(name);
     }
     refreshReorderWindow();
-    $("#mcOrderTab").on("click.mcReorder", refreshReorderWindow);
-    $("#mcSettingsModal").on("shown.bs.modal.mcReorder", refreshReorderWindow);
-}
-
-// Create localStorage elements in mcStorageContainer
-function createLocalStorageList() {
-    const formatPre = (key) => {
-        try { return JSON.stringify(JSON.parse(localStorage[key]), null, 2) }
-        catch { return "bad formatting" }
-    }
-    const $mcStorageList = $("#mcStorageList").empty();
-    const list = Object.keys(localStorage).sort((a, b) => a.localeCompare(b));
-    let totalBytes = 0;
-    for (const key of list) {
-        const bytes = new TextEncoder().encode(localStorage[key]).length;
-        totalBytes += bytes;
-        $mcStorageList.append($("<li>", { "data-key": key })
-            .append($("<i>", { class: "fa fa-caret-right clickAble toggle", "aria-hidden": "true" }))
-            .append($("<span>", { class: "name", text: key }))
-            .append($("<span>", { class: "size", text: bytes.toLocaleString() + " bytes" }))
-            .append($("<i>", { class: "fa fa-trash clickAble delete", "aria-hidden": "true" }))
-            .append($("<pre>", { text: formatPre(key) }).hide())
-        );
-    }
-    $("#mcStorageContainer > h4").text(`Local Storage (${list.length} item${list.length === 1 ? "" : "s"}) - ${totalBytes.toLocaleString()} bytes`);
-}
-
-// Select a tab and show its matching section
-function switchTab(tabKey) {
-    const $tabRoot = $("#mcSettingsModal");
-    $tabRoot.find(".tab").removeClass("selected");
-    $tabRoot.find(".tabSection").hide();
-    $tabRoot.find(`.tab[data-tab="${tabKey}"]`).addClass("selected");
-    $tabRoot.find(`.tabSection[data-tab="${tabKey}"]`).show();
-    if (tabKey === "mcActive") refreshActiveRows("noAfkKick", false);
-    if (tabKey === "mcStorage") createLocalStorageList();
 }
 
 // Return true if you are in a solo lobby or quiz
@@ -7936,27 +7988,29 @@ function isEmptyFunction(method) {
 }
 
 // Check the prototype as well as the instance, where our own wrappers can shadow it
-function hasExternalAfkOverride() {
-    const prototype = AfkKicker.prototype;
-    return isEmptyFunction(prototype.setupAfkTimeout)
-        || isEmptyFunction(prototype.setupHostTimeout)
-        || isEmptyFunction(afkKicker.setupAfkTimeout)
-        || isEmptyFunction(afkKicker.setupHostTimeout);
+function hasExternalAfkOverride(method) {
+    return isEmptyFunction(AfkKicker.prototype[method]) || isEmptyFunction(afkKicker[method]);
 }
 
 // Give the other script control of AFK handling for the rest of this page session
 function getNoAfkKickUnavailableReason() {
-    if (!noAfkKickUnavailable && hasExternalAfkOverride()) {
+    if (!noAfkKickUnavailable) {
+        const logoutOverridden = hasExternalAfkOverride("setupAfkTimeout");
+        const hostOverridden = hasExternalAfkOverride("setupHostTimeout");
+        if (!logoutOverridden && !hostOverridden) return;
+
         noAfkKickUnavailable = true;
-        if (releaseNoAfkKickHooks) {
-            releaseNoAfkKickHooks();
-            releaseNoAfkKickHooks = undefined;
-            if (noAfkKick) applyNoAfkKick(false);
+        const timersWereSuppressed = noAfkKick && Boolean(releaseNoAfkKickHooks);
+        releaseNoAfkKickHooks?.();
+        releaseNoAfkKickHooks = undefined;
+        clearAfkKickTimers(logoutOverridden, hostOverridden);
+
+        if (timersWereSuppressed) {
+            if (!logoutOverridden) afkKicker.setupAfkTimeout();
+            if (!hostOverridden && lobby.inLobby && lobby.isHost) afkKicker.setupHostTimeout();
         }
     }
-    if (noAfkKickUnavailable) {
-        return "Another script is overriding AMQ's AFK timers. Disable it to use No AFK Kick.";
-    }
+    return "Another script is overriding AMQ's AFK timers. Disable it to use No AFK Kick.";
 }
 
 // Wrap the client AFK timers when both are available so protection can be toggled
@@ -7991,21 +8045,23 @@ function setupNoAfkKick() {
     applyNoAfkKick();
 }
 
-// Cancel AFK kick timers and warnings, or restart normal timers when protection is disabled
-function applyNoAfkKick(enabled = noAfkKick) {
-    if (enabled) {
+// Clear the selected timers and stop a matching warning countdown through AMQ's confirm handler
+function clearAfkKickTimers(logout, host) {
+    if (logout) {
         // AMQ owns this timer; Tampermonkey's clearTimeout only cancels userscript timers
         unsafeWindow.clearTimeout(afkKicker.afkWarningTimeout);
         afkKicker.afkWarningTimeout = null;
-        afkKicker.clearHostTimeout();
-
-        // Confirm an existing AFK warning to clear its separate countdown
-        if (document.querySelector("#afkLogoutWarningTime, #afkHostWarningTime")) {
-            Swal.clickConfirm();
-        }
-        return;
     }
+    if (host) afkKicker.clearHostTimeout();
+    if ((logout && document.querySelector("#afkLogoutWarningTime"))
+        || (host && document.querySelector("#afkHostWarningTime"))) {
+        Swal.clickConfirm();
+    }
+}
 
+// Apply the No AFK Kick toggle to both native timers
+function applyNoAfkKick() {
+    if (noAfkKick) return clearAfkKickTimers(true, true);
     afkKicker.setupAfkTimeout();
     if (lobby.inLobby && lobby.isHost) {
         afkKicker.setupHostTimeout();
@@ -9554,6 +9610,29 @@ function applyStyles() {
         #mcHotkeyTable button.hk-input.unset {
             color: gray;
         }
+        .mcInfoOptions {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 8px 12px;
+        }
+        .mcCheckboxOption {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            margin: 0;
+            padding: 4px 7px;
+            border-radius: 3px;
+            font-weight: normal;
+            cursor: pointer;
+        }
+        .mcCheckboxOption:hover {
+            background: rgba(255, 255, 255, .08);
+        }
+        .mcCheckboxOption > input {
+            margin: 0;
+            cursor: inherit;
+        }
         .mcPersistToolbar {
             display: flex;
             align-items: center;
@@ -9567,18 +9646,17 @@ function applyStyles() {
         #mcPersistOptions {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-            gap: 8px 12px;
+            gap: 2px 12px;
         }
-        .mcPersistOption {
+        #mcAlertsContainer {
             display: flex;
-            align-items: center;
-            gap: 6px;
-            margin: 0;
-            font-weight: normal;
-            cursor: pointer;
+            flex-flow: row-reverse wrap;
+            align-items: flex-start;
+            gap: 8px 12px;
+            margin: 10px 0;
         }
-        .mcPersistOption > input {
-            margin: 0;
+        #mcAlertsTable {
+            margin-right: auto;
         }
         #mcAlertsTable th {
             font-weight: bold;
@@ -9586,6 +9664,9 @@ function applyStyles() {
         }
         #mcAlertsTable td {
             padding: 5px 20px 5px 0;
+        }
+        #mcAlertsTable td:not(:first-child) {
+            text-align: center;
         }
         #mcAlertsTable .customCheckbox {
             vertical-align: middle;
@@ -9605,7 +9686,26 @@ function applyStyles() {
             text-align: center;
         }
         #mcSettingsModal > .modal-dialog {
+            --mcDialogMargin: 10px;
             max-width: calc(100vw - 20px);
+            margin: var(--mcDialogMargin) auto;
+        }
+        #mcSettingsModal > .modal-dialog > .modal-content {
+            display: flex;
+            flex-direction: column;
+            max-height: calc(100dvh - 2 * var(--mcDialogMargin));
+        }
+        #mcSettingsModal :is(.modal-header, #mcTabContainer, .modal-footer) {
+            flex-shrink: 0;
+        }
+        #mcSettingsModal .modal-body {
+            min-height: 0;
+            overflow-y: auto;
+        }
+        @media (min-width: 768px) {
+            #mcSettingsModal > .modal-dialog {
+                --mcDialogMargin: 30px;
+            }
         }
         #mcOrderContainer {
             margin: 10px 0;
@@ -9733,31 +9833,80 @@ function applyStyles() {
             margin: 0;
             padding: 0;
         }
-        #mcStorageList li i.fa-caret-right, #mcStorageList li i.fa-caret-down {
-            font-size: 20px;
+        #mcStorageContainer {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            margin: 10px 0;
         }
-        #mcStorageList li span.name {
-            margin-left: 10px;
+        .mcStorageToolbar, .mcStorageActions, .mcStorageRow {
+            display: flex;
+            align-items: center;
+            gap: 8px;
         }
-        #mcStorageList li span.size {
-            margin-left: 10px;
-            opacity: .5;
+        .mcStorageToolbar {
+            justify-content: space-between;
+            flex-wrap: wrap;
         }
-        #mcStorageList li i.fa-trash {
-            margin-left: 10px;
+        .mcStorageToolbar h4 {
+            margin: 0 0 3px;
         }
-        #mcStorageList li i.fa-trash:hover {
+        .mcStorageActions {
+            flex-wrap: wrap;
+        }
+        #mcLocalStorageImportFile {
+            display: none;
+        }
+        #mcStorageSummary, .mcStorageSize {
+            font-variant-numeric: tabular-nums;
+            opacity: .75;
+        }
+        #mcStorageList {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+        }
+        #mcStorageList > li + li {
+            border-top: 1px solid var(--secondaryColor, #6d6d6d);
+        }
+        .mcStorageRow {
+            padding: 4px 0;
+        }
+        .mcStorageToggle {
+            display: flex;
+            flex: 1;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+            padding: 2px 0;
+            color: inherit;
+            background: transparent;
+            border: 0;
+            text-align: left;
+        }
+        .mcStorageToggle > i {
+            flex: 0 0 12px;
+            text-align: center;
+        }
+        .mcStorageKey, #mcStorageList pre {
+            overflow-wrap: anywhere;
+        }
+        .mcStorageSize {
+            white-space: nowrap;
+        }
+        .mcStorageDelete:hover {
             color: #d9534f;
         }
         #mcStorageList pre {
+            max-height: 260px;
+            overflow: auto;
             color: inherit;
-            background-color: inherit;
+            background: rgba(0, 0, 0, .18);
             border: 0;
             border-radius: 0;
-            font-size: 13px;
-            margin: 0;
-            padding: 0;
-            opacity: .8;
+            margin: 0 0 6px;
+            padding: 8px;
+            white-space: pre-wrap;
         }
     `;
     if (backgroundURL) css += `
