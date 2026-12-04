@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Chat Plus
 // @namespace    https://github.com/kempanator
-// @version      0.46
+// @version      0.47
 // @description  Add new features to chat and messages
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -26,10 +26,9 @@ New chat/message features:
 4. Move level, ticket, and note count to the right
 5. Bug fix for new dms not autoscrolling
 6. Load images/audio/video directly in chat
-7. Add a gif search window in chat using tenor
-8. Drag & drop or copy & paste file into chat/dm to automatically upload to litterbox
-9. Emoji shortcode convert in answer box and room title
-10. More emojis
+7. Drag & drop or copy & paste file into chat/dm to automatically upload to litterbox
+8. Emoji shortcode convert in answer box and room title
+9. More emojis
 */
 
 "use strict";
@@ -37,7 +36,7 @@ if (typeof Listener === "undefined") return;
 
 const tenorApiKey = "LIVDSRZULELA";
 const litterboxUrl = "https://litterbox.catbox.moe/resources/internals/api.php";
-const emojiCatalogueUrl = "https://cdn.jsdelivr.net/npm/emoji-toolkit@latest/emoji.json";
+const emojiCatalogUrl = "https://cdn.jsdelivr.net/npm/emoji-toolkit@latest/emoji.json";
 const skinModifiers = [0x1F3FB, 0x1F3FC, 0x1F3FD, 0x1F3FE, 0x1F3FF];
 const hairModifiers = [0x1F9B0, 0x1F9B1, 0x1F9B2, 0x1F9B3];
 const genderModifiers = [0x2642, 0x2640];
@@ -77,7 +76,7 @@ let $chatInput;
 let $gifResults;
 let gifSearchQuery;
 let gifResultOffset = 0;
-let customColorMap = Object.create(null);
+let customColorGroupIndex = new Map();
 
 // Initialize once AMQ finishes loading
 function startScript() {
@@ -135,8 +134,8 @@ function installHooks() {
         if (dmTimestamps) {
             $line.append($("<span>", { class: "cpDmTimestamp", text: getTimestamp() }), " ");
         }
-        const $name = $("<span>", { class: "cpDmUsername", text: sender + ":" })
-            .addClass(getPlayerColorClasses(sender));
+        const $name = $("<span>", { class: "cpDmUsername", text: sender + ":" });
+        applyPlayerColors($name, sender);
         $line.append($name, " ", message);
         this.$CHAT_CONTENT.append($line);
         if (atBottom) scrollToBottom(this.$CHAT_CONTENT);
@@ -210,15 +209,14 @@ function installHooks() {
 // Connect settings, chat observers, uploads, and answer-input emoji completion
 function setup() {
     window.addEventListener("amq:highlight-friends-changed", refreshHighlightColors);
+    window.addEventListener("amq:elodie-style-changed", applyStyles);
     createGraphicsSettings();
-    createGifSearch();
-    bindDisplaySettings();
-    bindMediaSettings();
-    bindLayoutSettings();
+    bindSettingsControls();
     updateSettingsControls();
     updateSettingsAvailability();
-    bindGifSearchEvents();
-    bindChatUploadEvents();
+    createGifSearch();
+    bindGifSearchControls();
+    setupChatUploads();
     observeChatMessages();
     setupAnswerInputEmojis();
     registerScriptInfo();
@@ -228,7 +226,7 @@ function setup() {
     if (resizeNexusChat) enableNexusChatResize();
 }
 
-// Keep registration text apart from startup and live chat behavior
+// Register script information for the installed userscripts menu
 function registerScriptInfo() {
     AMQ_addScriptData({
         name: "Chat Plus",
@@ -243,10 +241,9 @@ function registerScriptInfo() {
                 <li>4. Move level, ticket, and note count to the right</li>
                 <li>5. Bug fix for new dms not autoscrolling</li>
                 <li>6. Load images/audio/video directly in chat</li>
-                <li>7. Add a gif search window in chat using tenor</li>
-                <li>8. Drag & drop or copy & paste file into chat/dm to automatically upload to litterbox</li>
-                <li>9. Emoji shortcode convert in answer box and room title</li>
-                <li>10. More emojis</li>
+                <li>7. Drag & drop or copy & paste file into chat/dm to automatically upload to litterbox</li>
+                <li>8. Emoji shortcode convert in answer box and room title</li>
+                <li>9. More emojis</li>
             </ul>
         `
     });
@@ -254,151 +251,157 @@ function registerScriptInfo() {
 
 // Build the feature tabs inside AMQ's Graphics settings
 function createGraphicsSettings() {
-    $("#settingsGraphicContainer").append(/*html*/`
-        <div class="row cpGraphicsSettings">
-            <div id="cpSettings" class="col-xs-12">
-                <h3 id="cpSettingsTitle" class="clickAble">Chat Plus <i class="fa fa-fw fa-caret-right"></i></h3>
-                <div id="cpSettingsContent">
-                    <div id="cpSettingsTabs" class="tabContainer">
-                        <div id="cpDisplayTab" class="tab clickAble" data-tab="cpDisplay"><h5>Display</h5></div>
-                        <div id="cpMediaTab" class="tab clickAble" data-tab="cpMedia"><h5>Media</h5></div>
-                        <div id="cpLayoutTab" class="tab clickAble" data-tab="cpLayout"><h5>Layout</h5></div>
-                        <div id="cpInfoTab" class="tab clickAble right" data-tab="cpInfo">
-                            <h5><i class="fa fa-info-circle" aria-hidden="true"></i></h5>
-                        </div>
-                    </div>
-                    <div id="cpDisplayContainer" class="tabSection" data-tab="cpDisplay">
-                        <table class="cpSettingsTable">
-                            <thead><tr>
-                                <th scope="col">Channel</th>
-                                <th scope="col">Timestamps</th>
-                                <th scope="col">Name colors</th>
-                                <th scope="col">Max messages</th>
-                            </tr></thead>
-                            <tbody>
-                                <tr>
-                                    <th scope="row">Chat</th>
-                                    <td>${createSettingsCheckbox("cpChatTimestampsCheckbox")}</td>
-                                    <td>—</td>
-                                    <td><input id="cpChatMessageLimitInput" class="form-control" type="text"></td>
-                                </tr>
-                                <tr>
-                                    <th scope="row">Nexus</th>
-                                    <td>${createSettingsCheckbox("cpNexusTimestampsCheckbox")}</td>
-                                    <td>${createSettingsCheckbox("cpNexusNameColorsCheckbox")}</td>
-                                    <td><input id="cpNexusMessageLimitInput" class="form-control" type="text"></td>
-                                </tr>
-                                <tr>
-                                    <th scope="row">DM</th>
-                                    <td>${createSettingsCheckbox("cpDmTimestampsCheckbox")}</td>
-                                    <td>${createSettingsCheckbox("cpDmNameColorsCheckbox")}</td>
-                                    <td>—</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                        <div class="cpDisplayOptions">
-                            <div class="cpSettingsRow">
-                                <label for="cpTimestampFormatSelect">Timestamp format</label>
-                                <select id="cpTimestampFormatSelect" class="form-control">
-                                    <option value="HH:MM">HH:MM</option>
-                                    <option value="HH:MM:SS">HH:MM:SS</option>
-                                </select>
-                            </div>
-                            ${createSettingsCheckbox("cpMoreEmojisCheckbox", "More emojis")}
-                            ${createSettingsCheckbox("cpConvertShortcodesCheckbox", "Convert shortcodes")}
-                        </div>
-                    </div>
-                    <div id="cpMediaContainer" class="tabSection" data-tab="cpMedia">
-                        <div class="cpSettingsStack">
-                            <section class="cpSettingsGroup">
-                                <h4>Images, audio, and video</h4>
-                                <div class="cpSettingsOptions">
-                                    ${createSettingsCheckbox("cpLoadMediaCheckbox", "Load media in chat")}
-                                    <div id="cpAutoLoadMediaContainer" class="cpSettingsRow">
-                                        <label for="cpAutoLoadMediaSelect">Auto load</label>
-                                        <select id="cpAutoLoadMediaSelect" class="form-control">
-                                            <option value="never">Never</option>
-                                            <option value="friends">Friends</option>
-                                            <option value="all">All</option>
-                                        </select>
-                                    </div>
-                                </div>
-                            </section>
-                            <section class="cpSettingsGroup">
-                                <h4>GIFs</h4>
-                                <div class="cpSettingsOptions">
-                                    ${createSettingsCheckbox("cpGifSearchCheckbox", "GIF search")}
-                                    <div id="cpGifOptions" class="cpSettingsOptions">
-                                        <div class="cpSettingsRow">
-                                            <label for="cpGifHeightInput">Window height (px)</label>
-                                            <input id="cpGifHeightInput" class="form-control" type="text">
-                                        </div>
-                                        ${createSettingsCheckbox("cpSendGifOnClickCheckbox", "Send on click")}
-                                    </div>
-                                </div>
-                            </section>
-                            <section class="cpSettingsGroup">
-                                <h4>File Uploads</h4>
-                                ${createSettingsCheckbox("cpFileUploadsCheckbox", "Upload files to Litterbox")}
-                            </section>
-                        </div>
-                    </div>
-                    <div id="cpLayoutContainer" class="tabSection" data-tab="cpLayout">
-                        <div class="cpSettingsGrid">
-                            <section class="cpSettingsGroup">
-                                <h4>Chat windows</h4>
-                                <div class="cpSettingsRow">
-                                    <label for="cpDmWidthInput">Extra DM width (px)</label>
-                                    <input id="cpDmWidthInput" class="form-control" type="text">
-                                </div>
-                                <div class="cpSettingsRow">
-                                    <label for="cpDmHeightInput">Extra DM height (px)</label>
-                                    <input id="cpDmHeightInput" class="form-control" type="text">
-                                </div>
-                                ${createSettingsCheckbox("cpResizeNexusChatCheckbox", "Resize Nexus chat")}
-                            </section>
-                            <section class="cpSettingsGroup">
-                                <h4>XP and currency bar</h4>
-                                ${createSettingsCheckbox("cpReformatBottomBarCheckbox", "Reformat XP/Currency")}
-                                <div id="cpBottomBarOptions" class="cpSettingsFields">
-                                    <div class="cpSettingsRow">
-                                        <label for="cpXpBarWidthInput">XP bar width (px)</label>
-                                        <input id="cpXpBarWidthInput" class="form-control" type="text">
-                                    </div>
-                                    <div class="cpSettingsRow">
-                                        <label for="cpXpBarOffsetInput">Offset from right (px)</label>
-                                        <input id="cpXpBarOffsetInput" class="form-control" type="text">
-                                    </div>
-                                </div>
-                                <div id="cpLoadBalancerOptions" class="cpSettingsRow">
-                                    <label for="cpLoadBalancerOffsetInput">Load balancer from left (px)</label>
-                                    <input id="cpLoadBalancerOffsetInput" class="form-control" type="text">
-                                </div>
-                            </section>
-                        </div>
-                    </div>
-                    <div id="cpInfoContainer" class="tabSection" data-tab="cpInfo">
-                        <h4>Script Info</h4>
-                        <div>Created by: kempanator</div>
-                        <div>Version: ${GM_info.script.version}</div>
-                        <div>
-                            <a href="https://github.com/kempanator/amq-scripts/blob/main/amqChatPlus.user.js" target="_blank">Github</a>
-                            <a href="https://github.com/kempanator/amq-scripts/raw/main/amqChatPlus.user.js" target="_blank">Install</a>
-                        </div>
-                    </div>
+    const $content = createGraphicsSettingsSection("cp", "Chat Plus");
+    $content.append(/*html*/`
+        <div id="cpSettingsTabs" class="tabContainer">
+            <div id="cpDisplayTab" class="tab clickAble" data-tab="cpDisplay"><h5>Display</h5></div>
+            <div id="cpMediaTab" class="tab clickAble" data-tab="cpMedia"><h5>Media</h5></div>
+            <div id="cpLayoutTab" class="tab clickAble" data-tab="cpLayout"><h5>Layout</h5></div>
+            <div id="cpInfoTab" class="tab clickAble right" data-tab="cpInfo">
+                <h5><i class="fa fa-info-circle" aria-hidden="true"></i></h5>
+            </div>
+        </div>
+        <div id="cpDisplayContainer" class="tabSection" data-tab="cpDisplay">
+            <table class="cpSettingsTable">
+                <thead><tr>
+                    <th scope="col">Channel</th>
+                    <th scope="col">Timestamps</th>
+                    <th scope="col">Name colors</th>
+                    <th scope="col">Max messages</th>
+                </tr></thead>
+                <tbody>
+                    <tr>
+                        <th scope="row">Chat</th>
+                        <td>${createSettingsCheckbox("cpChatTimestampsCheckbox")}</td>
+                        <td>—</td>
+                        <td><input id="cpChatMessageLimitInput" class="form-control" type="text"></td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Nexus</th>
+                        <td>${createSettingsCheckbox("cpNexusTimestampsCheckbox")}</td>
+                        <td>${createSettingsCheckbox("cpNexusNameColorsCheckbox")}</td>
+                        <td><input id="cpNexusMessageLimitInput" class="form-control" type="text"></td>
+                    </tr>
+                    <tr>
+                        <th scope="row">DM</th>
+                        <td>${createSettingsCheckbox("cpDmTimestampsCheckbox")}</td>
+                        <td>${createSettingsCheckbox("cpDmNameColorsCheckbox")}</td>
+                        <td>—</td>
+                    </tr>
+                </tbody>
+            </table>
+            <div class="cpDisplayOptions">
+                <div class="cpSettingsRow">
+                    <label for="cpTimestampFormatSelect">Timestamp format</label>
+                    <select id="cpTimestampFormatSelect" class="form-control">
+                        <option value="HH:MM">HH:MM</option>
+                        <option value="HH:MM:SS">HH:MM:SS</option>
+                    </select>
                 </div>
+                ${createSettingsCheckbox("cpMoreEmojisCheckbox", "More emojis")}
+                ${createSettingsCheckbox("cpConvertShortcodesCheckbox", "Convert shortcodes")}
+            </div>
+        </div>
+        <div id="cpMediaContainer" class="tabSection" data-tab="cpMedia">
+            <div class="cpSettingsStack">
+                <section class="cpSettingsGroup">
+                    <h4>Images, audio, and video</h4>
+                    <div class="cpSettingsOptions">
+                        ${createSettingsCheckbox("cpLoadMediaCheckbox", "Load media in chat")}
+                        <div id="cpAutoLoadMediaContainer" class="cpSettingsRow">
+                            <label for="cpAutoLoadMediaSelect">Auto load</label>
+                            <select id="cpAutoLoadMediaSelect" class="form-control">
+                                <option value="never">Never</option>
+                                <option value="friends">Friends</option>
+                                <option value="all">All</option>
+                            </select>
+                        </div>
+                    </div>
+                </section>
+                <section class="cpSettingsGroup">
+                    <h4>GIFs</h4>
+                    <div class="cpSettingsOptions">
+                        ${createSettingsCheckbox("cpGifSearchCheckbox", "GIF search")}
+                        <div id="cpGifOptions" class="cpSettingsOptions">
+                            <div class="cpSettingsRow">
+                                <label for="cpGifHeightInput">Window height (px)</label>
+                                <input id="cpGifHeightInput" class="form-control" type="text">
+                            </div>
+                            ${createSettingsCheckbox("cpSendGifOnClickCheckbox", "Send on click")}
+                        </div>
+                    </div>
+                </section>
+                <section class="cpSettingsGroup">
+                    <h4>File Uploads</h4>
+                    ${createSettingsCheckbox("cpFileUploadsCheckbox", "Upload files to Litterbox")}
+                </section>
+            </div>
+        </div>
+        <div id="cpLayoutContainer" class="tabSection" data-tab="cpLayout">
+            <div class="cpSettingsGrid">
+                <section class="cpSettingsGroup">
+                    <h4>Chat windows</h4>
+                    <div class="cpSettingsRow">
+                        <label for="cpDmWidthInput">Extra DM width (px)</label>
+                        <input id="cpDmWidthInput" class="form-control" type="text">
+                    </div>
+                    <div class="cpSettingsRow">
+                        <label for="cpDmHeightInput">Extra DM height (px)</label>
+                        <input id="cpDmHeightInput" class="form-control" type="text">
+                    </div>
+                    ${createSettingsCheckbox("cpResizeNexusChatCheckbox", "Resize Nexus chat")}
+                </section>
+                <section class="cpSettingsGroup">
+                    <h4>XP and currency bar</h4>
+                    ${createSettingsCheckbox("cpReformatBottomBarCheckbox", "Reformat XP/Currency")}
+                    <div id="cpBottomBarOptions" class="cpSettingsFields">
+                        <div class="cpSettingsRow">
+                            <label for="cpXpBarWidthInput">XP bar width (px)</label>
+                            <input id="cpXpBarWidthInput" class="form-control" type="text">
+                        </div>
+                        <div class="cpSettingsRow">
+                            <label for="cpXpBarOffsetInput">Offset from right (px)</label>
+                            <input id="cpXpBarOffsetInput" class="form-control" type="text">
+                        </div>
+                    </div>
+                    <div id="cpLoadBalancerOptions" class="cpSettingsRow">
+                        <label for="cpLoadBalancerOffsetInput">Load balancer from left (px)</label>
+                        <input id="cpLoadBalancerOffsetInput" class="form-control" type="text">
+                    </div>
+                </section>
+            </div>
+        </div>
+        <div id="cpInfoContainer" class="tabSection" data-tab="cpInfo">
+            <h4>Script Info</h4>
+            <div>Created by: kempanator</div>
+            <div>Version: ${GM_info.script.version}</div>
+            <div>
+                <a href="https://github.com/kempanator/amq-scripts/blob/main/amqChatPlus.user.js" target="_blank">Github</a>
+                <a href="https://github.com/kempanator/amq-scripts/raw/main/amqChatPlus.user.js" target="_blank">Install</a>
             </div>
         </div>
     `);
-    $("#cpSettingsContent").hide();
-    $("#cpSettingsTitle").on("click", event => {
-        $(event.currentTarget).find("i").toggleClass("fa-caret-down fa-caret-right");
-        $("#cpSettingsContent").stop(true, true).slideToggle(150);
+}
+
+// Mount a collapsed Graphics section and return its content container
+function createGraphicsSettingsSection(prefix, title) {
+    const $section = $(/*html*/`
+        <div class="row amqScriptGraphicsSection ${prefix}GraphicsSettings">
+            <div id="${prefix}Settings" class="col-xs-12">
+                <h3 id="${prefix}SettingsTitle" class="amqScriptGraphicsTitle clickAble">
+                    ${title} <i class="fa fa-fw fa-caret-right" aria-hidden="true"></i>
+                </h3>
+                <div id="${prefix}SettingsContent" class="amqScriptGraphicsContent"></div>
+            </div>
+        </div>
+    `);
+    const $content = $section.find(".amqScriptGraphicsContent").hide();
+    $section.find(".amqScriptGraphicsTitle").on("click", event => {
+        $(event.currentTarget).children("i").toggleClass("fa-caret-down fa-caret-right");
+        $content.stop(true, true).slideToggle(150);
     });
-    $("#cpSettingsTabs").on("click", ".tab[data-tab]", event => {
-        switchTab(event.currentTarget.dataset.tab);
-    });
-    switchTab("cpDisplay");
+    $("#settingsGraphicContainer").append($section);
+    return $content;
 }
 
 // Use AMQ's checkbox markup consistently for standalone and table controls
@@ -454,22 +457,28 @@ function updateSettingsControls() {
 
 // Keep dependent controls dimmed and inactive while their feature is disabled
 function updateSettingsAvailability() {
+    $("#cpGifOptions").toggleClass("disabled", !gifSearch);
     $("#cpBottomBarOptions, #cpLoadBalancerOptions").toggleClass("disabled", !reformatBottomBar);
     $("#cpAutoLoadMediaContainer").toggleClass("disabled", !gcLoadMediaButton);
-    $("#cpGifOptions").toggleClass("disabled", !gifSearch);
 }
 
-// Apply display preferences while preserving the existing positive message limits
-function bindDisplaySettings() {
-    $("#cpChatTimestampsCheckbox").on("click", function () {
+// Connect the display, media, and layout panels to their preferences
+function bindSettingsControls() {
+    $("#cpSettingsTabs").on("click", ".tab[data-tab]", event => {
+        switchTab(event.currentTarget.dataset.tab);
+    });
+    switchTab("cpDisplay");
+
+    // Display controls
+    $("#cpChatTimestampsCheckbox").on("change", function () {
         gcTimestamps = this.checked;
         saveSettings();
     });
-    $("#cpNexusTimestampsCheckbox").on("click", function () {
+    $("#cpNexusTimestampsCheckbox").on("change", function () {
         ncTimestamps = this.checked;
         saveSettings();
     });
-    $("#cpDmTimestampsCheckbox").on("click", function () {
+    $("#cpDmTimestampsCheckbox").on("change", function () {
         dmTimestamps = this.checked;
         saveSettings();
     });
@@ -477,12 +486,12 @@ function bindDisplaySettings() {
         timestampFormat = this.value;
         saveSettings();
     });
-    $("#cpNexusNameColorsCheckbox").on("click", function () {
+    $("#cpNexusNameColorsCheckbox").on("change", function () {
         ncColor = this.checked;
         refreshHighlightColors();
         saveSettings();
     });
-    $("#cpDmNameColorsCheckbox").on("click", function () {
+    $("#cpDmNameColorsCheckbox").on("change", function () {
         dmColor = this.checked;
         refreshHighlightColors();
         saveSettings();
@@ -501,19 +510,17 @@ function bindDisplaySettings() {
         nexusCoopChat.MAX_CHAT_MESSAGES = value;
         saveSettings();
     });
-    $("#cpMoreEmojisCheckbox").on("click", function () {
+    $("#cpMoreEmojisCheckbox").on("change", function () {
         fetchEmojiList = this.checked;
         saveSettings();
     });
-    $("#cpConvertShortcodesCheckbox").on("click", function () {
+    $("#cpConvertShortcodesCheckbox").on("change", function () {
         convertShortcodes = this.checked;
         saveSettings();
     });
-}
 
-// Apply media preferences and update only the controls affected by each toggle
-function bindMediaSettings() {
-    $("#cpLoadMediaCheckbox").on("click", function () {
+    // Media Controls
+    $("#cpLoadMediaCheckbox").on("change", function () {
         gcLoadMediaButton = this.checked;
         updateSettingsAvailability();
         saveSettings();
@@ -522,7 +529,7 @@ function bindMediaSettings() {
         gcAutoLoadMedia = this.value;
         saveSettings();
     });
-    $("#cpGifSearchCheckbox").on("click", function () {
+    $("#cpGifSearchCheckbox").on("change", function () {
         gifSearch = this.checked;
         $("#cpGifButtonContainer").toggle(gifSearch);
         if (!gifSearch) $("#gcGifContainer").hide();
@@ -537,18 +544,16 @@ function bindMediaSettings() {
         applyStyles();
         saveSettings();
     });
-    $("#cpSendGifOnClickCheckbox").on("click", function () {
+    $("#cpSendGifOnClickCheckbox").on("change", function () {
         gifSendOnClick = this.checked;
         saveSettings();
     });
-    $("#cpFileUploadsCheckbox").on("click", function () {
+    $("#cpFileUploadsCheckbox").on("change", function () {
         fileUploadToLitterbox = this.checked;
         saveSettings();
     });
-}
 
-// Apply window and bottom-bar dimensions after validating each numeric input
-function bindLayoutSettings() {
+    // Layout Controls
     $("#cpLoadBalancerOffsetInput").on("blur", function () {
         const value = parseInt(this.value);
         if (!Number.isInteger(value) || value < 0) return;
@@ -584,13 +589,13 @@ function bindLayoutSettings() {
         applyStyles();
         saveSettings();
     });
-    $("#cpResizeNexusChatCheckbox").on("click", function () {
+    $("#cpResizeNexusChatCheckbox").on("change", function () {
         resizeNexusChat = this.checked;
         if (resizeNexusChat) enableNexusChatResize();
         else $("#nexusCoopMainContainer").removeAttr("style");
         saveSettings();
     });
-    $("#cpReformatBottomBarCheckbox").on("click", function () {
+    $("#cpReformatBottomBarCheckbox").on("change", function () {
         reformatBottomBar = this.checked;
         updateSettingsAvailability();
         applyStyles();
@@ -663,21 +668,27 @@ function processNexusMessage($message) {
         if (!$name.length) $timestamp.css("margin-right", "7px");
         $message.prepend($timestamp);
     }
-    if (ncColor) $name.addClass(getPlayerColorClasses($name.text().slice(0, -1)));
+    if (ncColor) applyPlayerColors($name, $name.text().slice(0, -1));
     if (atBottom) scrollToBottom(nexusCoopChat.$chatMessageContainer);
 }
 
-// Use the same relationship and custom-group classes in Nexus and direct messages
-function getPlayerColorClasses(name) {
-    const classes = [];
-    if (name === selfName) classes.push("self");
-    else if (socialTab.isFriend(name)) classes.push("friend");
-    const groupIndex = customColorMap[name.toLowerCase()];
-    if (groupIndex !== undefined) classes.push("customColor" + groupIndex);
-    return classes.join(" ");
+// Identify the player's relationship in display priority order
+function getPlayerRelationship(name) {
+    if (name === selfName) return "self";
+    if (socialTab.isFriend(name)) return "friend";
+    if (socialTab.isBlocked(name)) return "blocked";
+    return "";
 }
 
-// Mount the GIF picker and cache its frequently used input and result container
+// Use the same relationship classes and custom-group attribute in Nexus and direct messages
+function applyPlayerColors($element, name) {
+    const relationship = getPlayerRelationship(name);
+    $element.removeClass("self friend")
+        .addClass(relationship === "blocked" ? "" : relationship)
+        .attr("data-hf-color-group", customColorGroupIndex.get(name.toLowerCase()) ?? null);
+}
+
+// Mount the GIF picker and cache its result container
 function createGifSearch() {
     $("#gcChatContent .gcInputContainer").append(/*html*/`
         <div id="cpGifButtonContainer">
@@ -694,13 +705,13 @@ function createGifSearch() {
             </div>
         </div>
     `);
-    $chatInput = $("#gcInput");
+    $("#cpGifButtonContainer").toggle(gifSearch);
     $gifResults = $("#cpGifResults");
     $gifResults.perfectScrollbar();
 }
 
 // Open the GIF picker, start searches, and request the next page at the bottom
-function bindGifSearchEvents() {
+function bindGifSearchControls() {
     $("#gcGifSearchButton").on("click", () => {
         const $picker = $("#gcGifContainer");
         if ($picker.is(":visible")) {
@@ -815,7 +826,8 @@ function restoreChatScroll(atBottom) {
 }
 
 // Show upload feedback only for drag events while file uploads are enabled
-function bindChatUploadEvents() {
+function setupChatUploads() {
+    $chatInput = $("#gcInput");
     $chatInput.popover({
         container: "#gcChatContent",
         placement: "top",
@@ -975,8 +987,8 @@ class AnswerInputEmoteSelector {
     }
 
     handleKeydown(...args) {
-        const dropdown = quiz.answerInput.typingInput.autoCompleteController.awesomepleteInstance.ul;
-        if (!dropdown.hasAttribute("hidden")) return;
+        const autocomplete = autoCompleteController.awesomepleteInstances.find(instance => instance.input === this.$input[0]);
+        if (autocomplete && !autocomplete.ul.hidden) return;
         this.defaultKeyHandler.apply(this, args);
     }
 
@@ -1003,7 +1015,7 @@ function setupAnswerInputEmojis() {
 // Load the extra catalogue once during startup when the setting is enabled
 async function loadEmojiCatalogue() {
     try {
-        const response = await fetch(emojiCatalogueUrl);
+        const response = await fetch(emojiCatalogUrl);
         const catalogue = await response.json();
         populateEmojiMaps(catalogue);
     }
@@ -1200,24 +1212,25 @@ function refreshHighlightColors() {
     $(selector).each(function () {
         const $name = $(this);
         const playerName = $name.text().slice(0, -1);
-        $name.removeClass(removePlayerColorClasses).addClass(getPlayerColorClasses(playerName));
+        applyPlayerColors($name, playerName);
     });
 }
 
-// Remove only the relationship and group classes managed by Chat Plus
-function removePlayerColorClasses(index, className) {
-    return className.split(/\s+/)
-        .filter(name => /^(self|friend|customColor\d+)$/.test(name))
-        .join(" ");
+// Index the last matching group for each player, including disabled groups
+function buildCustomColorGroupIndex(groups) {
+    const groupIndex = new Map();
+    for (const [index, group] of groups.entries()) {
+        for (const player of group.players) {
+            groupIndex.set(player.toLowerCase(), index);
+        }
+    }
+    return groupIndex;
 }
 
 // Refresh player lookups and compose settings, layout, media, and highlight styles
 function applyStyles() {
     const hfSettings = loadHighlightSettings();
-    customColorMap = Object.create(null);
-    for (const [index, group] of hfSettings.customColors.entries()) {
-        for (const player of group.players) customColorMap[player.toLowerCase()] = index;
-    }
+    customColorGroupIndex = buildCustomColorGroupIndex(hfSettings.customColors);
     const styles = [createBaseStyles(), createChatLayoutStyles(), createMediaStyles()];
     if (dmColor) styles.push(createNameColorStyles(".cpDmUsername", hfSettings));
     if (ncColor) styles.push(createNameColorStyles(".nexusCoopChatName", hfSettings));
@@ -1243,7 +1256,7 @@ function createNameColorStyles(selector, hfSettings) {
     hfSettings.customColors.forEach((group, index) => {
         if (!group.enabled) return;
         rules.push(/*css*/`
-            ${selector}.customColor${index} {
+            ${selector}[data-hf-color-group="${index}"] {
                 color: ${group.color};
             }
         `);
@@ -1254,10 +1267,10 @@ function createNameColorStyles(selector, hfSettings) {
 // Keep the settings and message decoration CSS separate from adjustable dimensions
 function createBaseStyles() {
     return /*css*/`
-        #settingsGraphicContainer .cpGraphicsSettings {
+        #settingsGraphicContainer .amqScriptGraphicsSection {
             padding-top: 10px;
         }
-        #cpSettingsTitle {
+        #settingsGraphicContainer .amqScriptGraphicsTitle {
             margin: 0;
             padding: 0;
             font-size: 16px;
@@ -1265,7 +1278,7 @@ function createBaseStyles() {
             text-align: center;
             cursor: pointer;
         }
-        #cpSettingsContent {
+        #settingsGraphicContainer .amqScriptGraphicsContent {
             margin: 0;
             padding: 5px 0 0;
         }
@@ -1483,7 +1496,7 @@ function createMediaStyles() {
         }
         #gcGifSearchButton > i {
             font-size: 25px;
-            color: #1b1b1b;
+            color: var(--textColor, #1b1b1b);
         }
         #gcGifContainer {
             width: 100%;
@@ -1491,7 +1504,7 @@ function createMediaStyles() {
             display: none;
             position: absolute;
             bottom: 75px;
-            background-color: rgba(0, 0, 0, 0.5);
+            background-color: var(--primaryColorTransparent, rgba(0, 0, 0, 0.5));
             z-index: 20;
         }
         #cpGifSearchInput {
