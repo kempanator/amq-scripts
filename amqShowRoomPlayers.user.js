@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Show Room Players
 // @namespace    https://github.com/kempanator
-// @version      0.35
+// @version      0.36
 // @description  Adds extra functionality to room tiles
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -27,7 +27,7 @@ let showPlayerColors;
 let showCustomColors;
 let showPlayerLevels;
 let playerListMaxHeight;
-let customColorMap = Object.create(null);
+let customColorGroupIndex = new Map();
 
 // Initialize once AMQ finishes loading
 function startScript() {
@@ -91,7 +91,7 @@ function installHooks() {
 
         list.sort((a, b) => a.name.localeCompare(b.name)).forEach(({ name, level }) => {
             const $entry = $(format(this.PLAYER_ROW_TEMPLATE, name, level));
-            applyPlayerColorClasses($entry, name);
+            applyPlayerColors($entry, name);
 
             $entry.click(() => {
                 this.$playerListContainer.addClass("open");
@@ -175,28 +175,11 @@ function installHooks() {
 // Build the script UI and bind its events
 function setup() {
     createGraphicsSettings();
+    bindSettingsControls();
+    updateSettingsControls();
     window.addEventListener("amq:highlight-friends-changed", refreshHighlightColors);
-    new Listener("New Rooms", (data) => {
-        for (const item of data.standard) {
-            setTimeout(() => {
-                const room = roomBrowser.activeRooms[item.id];
-                if (room) {
-                    room.clickHostName(item.host);
-                }
-            }, 1);
-        }
-    }).bindListener();
-    new Listener("Room Change", (data) => {
-        if (data.newHost) {
-            setTimeout(() => {
-                const room = roomBrowser.activeRooms[data.roomId];
-                if (room) {
-                    room.updateAvatar(data.newHost.avatar);
-                    room.clickHostName(data.newHost.name);
-                }
-            }, 1);
-        }
-    }).bindListener();
+    bindGameListener("New Rooms", updateNewRoomHosts, { afterClient: true });
+    bindGameListener("Room Change", updateChangedRoomHost, { afterClient: true });
 
     applyStyles();
     AMQ_addScriptData({
@@ -216,39 +199,79 @@ function setup() {
     });
 }
 
+// Bind a game event, optionally waiting for AMQ's synchronous handlers to finish
+function bindGameListener(eventName, handler, { afterClient = false } = {}) {
+    const callback = afterClient
+        ? data => queueMicrotask(() => handler(data))
+        : handler;
+
+    new Listener(eventName, callback).bindListener();
+}
+
+// Make host names clickable once AMQ has created the new tiles
+function updateNewRoomHosts(data) {
+    for (const { id, host } of data.standard) {
+        roomBrowser.activeRooms[id]?.clickHostName(host);
+    }
+}
+
+// Update the host link and avatar after AMQ has updated the tile
+function updateChangedRoomHost(data) {
+    if (!data.newHost) return;
+    const room = roomBrowser.activeRooms[data.roomId];
+    if (!room) return;
+    room.updateAvatar(data.newHost.avatar);
+    room.clickHostName(data.newHost.name);
+}
+
 // Add room-list preferences to a collapsible Graphics settings section
 function createGraphicsSettings() {
-    $("#settingsGraphicContainer").append(/*html*/`
-        <div class="row srpGraphicsSettings">
-            <div id="srpSettings" class="col-xs-12">
-                <h3 id="srpSettingsTitle" class="clickAble">Show Room Players <i class="fa fa-fw fa-caret-right"></i></h3>
-                <div id="srpSettingsContent">
-                    <div class="srpSettingsRow">
-                        <div class="customCheckbox">
-                            <input type="checkbox" id="srpShowPlayerLevelsCheckbox">
-                            <label for="srpShowPlayerLevelsCheckbox"><i class="fa fa-check"></i></label>
-                        </div>
-                        <label for="srpShowPlayerLevelsCheckbox">Show player levels</label>
-                    </div>
-                    <div class="srpSettingsRow">
-                        <label for="srpPlayerListMaxHeightInput">Player list max height (px)</label>
-                        <input id="srpPlayerListMaxHeightInput" class="form-control" type="number" min="1" step="1">
-                    </div>
-                </div>
+    const $content = createGraphicsSettingsSection("srp", "Show Room Players");
+    $content.append(/*html*/`
+        <div class="srpSettingsRow">
+            <div class="customCheckbox">
+                <input type="checkbox" id="srpShowPlayerLevelsCheckbox">
+                <label for="srpShowPlayerLevelsCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label>
+            </div>
+            <label for="srpShowPlayerLevelsCheckbox">Show player levels</label>
+        </div>
+        <div class="srpSettingsRow">
+            <label for="srpPlayerListMaxHeightInput">Player list max height (px)</label>
+            <input id="srpPlayerListMaxHeightInput" class="form-control" type="number" min="1" step="1">
+        </div>
+    `);
+}
+
+// Mount a collapsed Graphics section and return its content container
+function createGraphicsSettingsSection(prefix, title) {
+    const $section = $(/*html*/`
+        <div class="row amqScriptGraphicsSection ${prefix}GraphicsSettings">
+            <div id="${prefix}Settings" class="col-xs-12">
+                <h3 id="${prefix}SettingsTitle" class="amqScriptGraphicsTitle clickAble">
+                    ${title} <i class="fa fa-fw fa-caret-right" aria-hidden="true"></i>
+                </h3>
+                <div id="${prefix}SettingsContent" class="amqScriptGraphicsContent"></div>
             </div>
         </div>
     `);
-    $("#srpSettingsContent").hide();
-    $("#srpSettingsTitle").on("click", event => {
-        $(event.currentTarget).find("i").toggleClass("fa-caret-down fa-caret-right");
-        $("#srpSettingsContent").stop(true, true).slideToggle(150);
+    const $content = $section.find(".amqScriptGraphicsContent").hide();
+    $section.find(".amqScriptGraphicsTitle").on("click", event => {
+        $(event.currentTarget).children("i").toggleClass("fa-caret-down fa-caret-right");
+        $content.stop(true, true).slideToggle(150);
     });
-    $("#srpShowPlayerLevelsCheckbox").prop("checked", showPlayerLevels).on("change", function () {
+    $("#settingsGraphicContainer").append($section);
+    return $content;
+}
+
+// Save valid changes and refresh room tile styles
+function bindSettingsControls() {
+    const $settings = $("#srpSettings");
+    $settings.find("#srpShowPlayerLevelsCheckbox").on("change", function () {
         showPlayerLevels = this.checked;
         saveSettings();
         applyStyles();
     });
-    $("#srpPlayerListMaxHeightInput").val(playerListMaxHeight).on("change", function () {
+    $settings.find("#srpPlayerListMaxHeightInput").on("change", function () {
         const value = this.valueAsNumber;
         if (!Number.isInteger(value) || value <= 0) {
             this.value = playerListMaxHeight;
@@ -258,6 +281,13 @@ function createGraphicsSettings() {
         saveSettings();
         applyStyles();
     });
+}
+
+// Reflect the current room list preferences in their controls
+function updateSettingsControls() {
+    const $settings = $("#srpSettings");
+    $settings.find("#srpShowPlayerLevelsCheckbox").prop("checked", showPlayerLevels);
+    $settings.find("#srpPlayerListMaxHeightInput").val(playerListMaxHeight);
 }
 
 // Read a JSON object from localStorage, returning an empty object if invalid
@@ -350,34 +380,30 @@ function saveSettings() {
 function refreshHighlightColors() {
     applyStyles();
     $(".rbrPlayerListEntry[data-srp-player-name]").each(function () {
-        applyPlayerColorClasses($(this), this.getAttribute("data-srp-player-name"));
+        applyPlayerColors($(this), this.getAttribute("data-srp-player-name"));
     });
 }
 
-// Preserve unrelated classes while replacing this script's player-color markers
-function removePlayerColorClasses(index, className) {
-    return className.split(/\s+/)
-        .filter(name => /^(self|friend|blocked|customColor\d+)$/.test(name))
-        .join(" ");
+// Identify the player's relationship in display priority order
+function getPlayerRelationship(name) {
+    if (name === selfName) return "self";
+    if (socialTab.isFriend(name)) return "friend";
+    if (socialTab.isBlocked(name)) return "blocked";
+    return "";
 }
 
-// Retain each entry's player identity so existing lists can be recolored in place
-function applyPlayerColorClasses($entry, name) {
-    const classes = [];
-    if (name === selfName) classes.push("self");
-    else if (socialTab.isFriend(name)) classes.push("friend");
-    else if (socialTab.isBlocked(name)) classes.push("blocked");
-    const key = name.toLowerCase();
-    if (Object.hasOwn(customColorMap, key)) classes.push("customColor" + customColorMap[key]);
+// Retain player identity while updating relationship classes and the winning custom group
+function applyPlayerColors($entry, name) {
     $entry.attr("data-srp-player-name", name)
-        .removeClass(removePlayerColorClasses)
-        .addClass(classes.join(" "));
+        .attr("data-hf-color-group", customColorGroupIndex.get(name.toLowerCase()) ?? null)
+        .removeClass("self friend blocked")
+        .addClass(getPlayerRelationship(name));
 }
 
 // Refresh membership and compose the fixed and configurable room-list styles
 function applyStyles() {
     const hfSettings = loadHighlightSettings();
-    rebuildCustomColorMap(hfSettings.customColors);
+    customColorGroupIndex = buildCustomColorGroupIndex(hfSettings.customColors);
     const css = [createBaseStyles(), createPlayerListStyles(hfSettings)].join("\n");
     let style = document.getElementById("showRoomPlayersStyle");
     if (!style) {
@@ -388,23 +414,24 @@ function applyStyles() {
     style.textContent = css.trim();
 }
 
-// Retain later-group priority even when that group's color is disabled
-function rebuildCustomColorMap(customColors) {
-    customColorMap = Object.create(null);
-    customColors.forEach((group, index) => {
+// Index the last matching group for each player, including disabled groups
+function buildCustomColorGroupIndex(groups) {
+    const groupIndex = new Map();
+    for (const [index, group] of groups.entries()) {
         for (const player of group.players) {
-            customColorMap[player.toLowerCase()] = index;
+            groupIndex.set(player.toLowerCase(), index);
         }
-    });
+    }
+    return groupIndex;
 }
 
 // Keep fixed settings and room-tile layout separate from saved preferences
 function createBaseStyles() {
     return /*css*/`
-        #settingsGraphicContainer .srpGraphicsSettings {
+        #settingsGraphicContainer .amqScriptGraphicsSection {
             padding-top: 10px;
         }
-        #srpSettingsTitle {
+        #settingsGraphicContainer .amqScriptGraphicsTitle {
             margin: 0;
             padding: 0;
             font-size: 16px;
@@ -412,7 +439,7 @@ function createBaseStyles() {
             text-align: center;
             cursor: pointer;
         }
-        #srpSettingsContent {
+        #settingsGraphicContainer .amqScriptGraphicsContent {
             margin: 0;
             padding: 5px 0 0;
         }
@@ -476,7 +503,7 @@ function createPlayerListStyles(hfSettings) {
         hfSettings.customColors.forEach((group, index) => {
             if (!group.enabled) return;
             rules.push(/*css*/`
-                .rbrPlayerListEntry.customColor${index} .rbrPlayerListEntryName {
+                .rbrPlayerListEntry[data-hf-color-group="${index}"] .rbrPlayerListEntryName {
                     color: ${group.color};
                 }
             `);
