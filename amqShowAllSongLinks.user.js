@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Show All Song Links
 // @namespace    https://github.com/kempanator
-// @version      0.13
+// @version      0.14
 // @description  Show all song links in the song info container
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -44,7 +44,7 @@ function startScript() {
     observer.observe(loadingScreen, { attributes: true, attributeFilter: ["class"] });
 }
 
-// Restore preferences before mounting the settings and binding quiz results
+// Restore preferences and connect the quiz and AMQdle song info
 function setup() {
     enabledAnimeLinks = loadSettings();
     $qpSongInfoLinkRow = $("#qpSongInfoLinkRow");
@@ -52,6 +52,7 @@ function setup() {
     bindSettingsControls();
     updateSettingsControls();
     bindGameListener("answer results", updateSongLinks, { afterClient: true });
+    bindAmqdleSongInfo();
 
     applyStyles();
     AMQ_addScriptData({
@@ -60,7 +61,7 @@ function setup() {
         version: GM_info.script.version,
         link: "https://github.com/kempanator/amq-scripts/raw/main/amqShowAllSongLinks.user.js",
         description: `
-            <p>Show all song links in the song info container</p>
+            <p>Show all available links in the quiz and AMQdle song info</p>
             <p>Choose anime links in Settings → Graphics → Show All Song Links</p>
         `
     });
@@ -145,25 +146,44 @@ function saveSettings() {
 
 // Replace the native link group after AMQ reveals the song
 function updateSongLinks(data) {
-    const $animeLinks = $("<span>", { class: "saslAnimeLinks" });
-    for (const site of LISTS) {
-        const url = getAnimeLinkUrl(data.songInfo?.siteIds, site);
-        $animeLinks.append(buildLink(url, site.label).attr("data-site", site.key));
-    }
-    $animeLinks.append("<br>");
-    const $links = $("<b>").append($animeLinks);
+    const $links = $("<b>").append(buildAnimeLinks(data.songInfo?.siteIds));
     for (const item of SONG_LINKS) {
         const target = getSongMediaTarget(data.songInfo?.videoTargetMap, item.key);
         $links.append(buildLink(resolveSongMediaUrl(target), item.label));
     }
     $qpSongInfoLinkRow.find("b").remove();
     $qpSongInfoLinkRow.prepend($links);
-    updateAnimeLinkVisibility();
 }
 
-// Apply visibility to the current result and remove the extra line if every site is off
-function updateAnimeLinkVisibility() {
-    const $animeLinks = $qpSongInfoLinkRow.find(".saslAnimeLinks");
+// Refresh the site links whenever AMQdle displays song info and keep its native video link
+function bindAmqdleSongInfo() {
+    const infoContainer = amqdleGame.videoController.infoContainer;
+    const $links = infoContainer.$videoLink.parent();
+    $links.contents().filter((_, node) => node.nodeType === Node.TEXT_NODE).remove();
+    infoContainer.$animeLink.hide();
+
+    const originalUpdateInfo = infoContainer.updateInfo;
+    infoContainer.updateInfo = function (songInfo) {
+        originalUpdateInfo.call(this, songInfo);
+        $links.children(".saslAnimeLinks").remove();
+        $links.prepend(buildAnimeLinks(songInfo.siteIds));
+    };
+}
+
+// Build the same set of configured anime links for either song info display
+function buildAnimeLinks(siteIds) {
+    const $animeLinks = $("<span>", { class: "saslAnimeLinks" });
+    for (const site of LISTS) {
+        const url = getAnimeLinkUrl(siteIds, site);
+        $animeLinks.append(buildLink(url, site.label).attr("data-site", site.key));
+    }
+    $animeLinks.append("<br>");
+    updateAnimeLinkVisibility($animeLinks);
+    return $animeLinks;
+}
+
+// Apply preferences to both displays and hide the extra line when every site is off
+function updateAnimeLinkVisibility($animeLinks = $(".saslAnimeLinks")) {
     $animeLinks.children("a").each(function () {
         $(this).toggle(enabledAnimeLinks.has(this.dataset.site));
     });
@@ -243,8 +263,16 @@ function applyStyles() {
             font-weight: normal;
             cursor: pointer;
         }
-        #qpSongInfoLinkRow b a {
+        #qpSongInfoLinkRow b a,
+        .apVideoResultInfoLinkRow b a {
             margin: 0 3px;
+        }
+        .apVideoResultInfoLinkRow > b {
+            display: block;
+            padding: 0 24px;
+        }
+        .apVideoResultInfoLinkRow .saslAnimeLinks > a {
+            display: inline-block;
         }
         #qpExtraSongInfo {
             z-index: 1;
