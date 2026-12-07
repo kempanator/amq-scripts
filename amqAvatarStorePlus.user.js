@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Avatar Store Plus
 // @namespace    https://github.com/kempanator
-// @version      0.11
+// @version      0.12
 // @description  More features for the avatar store
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -45,9 +45,13 @@ let $wishlist;
 let $aspColorNames;
 let aspStoreColorCatalogRankMap = new Map();
 let hotkeyController;
-let hotKeys;
 
 const hotkeyActions = {
+    toggleStore: {
+        label: "Toggle Avatar Store",
+        enabled: (event) => !event.repeat,
+        run: () => storeWindow.toggle()
+    },
     prevPage: {
         label: "Prev Page",
         enabled: () => storeWindow.open,
@@ -65,6 +69,10 @@ const hotkeyActions = {
 };
 
 const BULK_BUY_DELAY_MS = 200;
+const TILE_DIMENSION_PROPERTIES = {
+    avatarTileWidth: ["width"],
+    avatarTileGap: ["column-gap", "margin-bottom"],
+};
 const CURRENCY_BASE_URL = "https://animemusicquiz.com/cdn/v1/ui/currency/30px/";
 const TIER_MAP = {
     0: {
@@ -126,25 +134,52 @@ function startScript() {
 // Restore preferences and create runtime state before startup
 function initializeState() {
     const settings = loadSettings();
-    avatarTileWidth = settings.avatarTileWidth;
-    avatarTileGap = settings.avatarTileGap;
-    avatarInfoLogging = settings.avatarInfoLogging;
-    disableBulkBuy = settings.disableBulkBuy;
-    legacyAvatarStoreFilters = settings.legacyAvatarStoreFilters;
-    hideFilteredAvatars = settings.hideFilteredAvatars;
-    wishlist = settings.wishlist;
-    wishlistSort = settings.wishlistSort;
+    applySettingsData(settings);
     hotkeyController = new HotkeyController({
         actions: hotkeyActions,
         savedBindings: settings.hotKeys,
         onChange: saveSettings
     });
-    hotKeys = hotkeyController.bindings;
 }
 
-// Setup
+// Set up the store interface and connect it to AMQ
 function setup() {
-    // Build legacy and modern store top filters
+    setupFilters();
+    setupPanels();
+    setupAvatarControls();
+    installStoreHooks();
+    setupSearch();
+    setupWishlist();
+    setupSettings();
+    bindStoreOwnershipListeners();
+
+    applyAspStoreTopPanelsMode();
+    applyStyles();
+
+    AMQ_addScriptData({
+        name: "Avatar Store Plus",
+        author: "kempanator",
+        version: GM_info.script.version,
+        link: "https://github.com/kempanator/amq-scripts/raw/main/amqAvatarStorePlus.user.js",
+        description: `
+            <b>Adds new features to the avatar store:</b>
+            <ul>
+                <li>Improved filtering system</li>
+                <li>Option to hide filtered-out avatars instead of dimming them</li>
+                <li>Search avatar colors, jump to the next match</li>
+                <li>Display skin ownership counts</li>
+                <li>Bulk buy multiple skins on the current page</li>
+                <li>Wishlist for individual skins (click a heart on a tile)</li>
+                <li>Set a custom size for store avatar tiles</li>
+                <li>Randomize your current avatar and background</li>
+                <li>Unhide and fix filtering for event skins</li>
+            </ul>
+        `
+    });
+}
+
+// Build the modern filter controls and retain AMQ’s original filter header
+function setupFilters() {
     const $top = $("#swRightColumnTop");
     $modernFilters = $(`
         <div id="aspModernStoreTopFilters">
@@ -208,6 +243,35 @@ function setup() {
     legacyAvatarStoreFilters ? $modernFilters.hide() : $legacyFilters.hide();
     $top.append($legacyFilters, $modernFilters);
 
+    $("#aspModernFiltersReset").on("click", function () {
+        $modernFilters.find(".asp-stf-row").each(function () {
+            const $row = $(this);
+            if ($row.attr("data-asp-stf-axis") === "costTier") {
+                $row.find(".asp-stf-tier").addClass("active");
+            }
+            else {
+                $row.find(".asp-stf-seg").removeClass("active");
+                $row.find('.asp-stf-seg[data-asp-stf-value="all"]').addClass("active");
+            }
+        });
+        applyAspStoreTopFilters();
+    });
+    $modernFilters.on("click", ".asp-stf-seg", function () {
+        const $btn = $(this);
+        const $row = $btn.closest(".asp-stf-row");
+        $row.find(".asp-stf-seg").removeClass("active");
+        $btn.addClass("active");
+        applyAspStoreTopFilters();
+    });
+    $modernFilters.on("click", ".asp-stf-tier", function () {
+        const $btn = $(this);
+        $btn.toggleClass("active");
+        applyAspStoreTopFilters();
+    });
+}
+
+// Mount the store’s tab buttons and panels
+function setupPanels() {
     // Create tab container (tab buttons)
     const $tabContainer = $(`
         <div id="aspAvatarTabContainer" class="tabContainer">
@@ -289,8 +353,8 @@ function setup() {
                 <div id="aspContextBreakdown" class="asp-context-breakdown"></div>
             </div>
             <h4>Bulk Buy</h4>
-            <p class="asp-bulk-note">Top-of-store filters apply</p>
-            <button type="button" id="aspBuyAllBtn" class="btn btn-default" title="Buy all skins on this page">Buy</button>
+            <p class="asp-bulk-note">Store filters and search apply</p>
+            <button type="button" id="aspBuyAllBtn" class="btn btn-default" title="Review matching skins on this page">Buy</button>
         </div>
     `);
 
@@ -385,13 +449,23 @@ function setup() {
                     Disable bulk purchases
                 </label>
             </div>
-            <button type="button" id="aspApplyStylesButton" class="btn btn-default">Apply Styles</button>
         </div>
     `);
 
     // Insert all containers in order
     $bottomInner.prepend($tabContainer, $avatarContainer, $searchContainer, $wishlistContainer, $settingsContainer);
 
+    $searchInput = $("#aspSearchInput");
+    $wishlist = $("#aspWishlistList");
+
+    $("#aspAvatarTabContainer").on("click", ".tab[data-tab]", event => {
+        switchTab(event.currentTarget.dataset.tab);
+    });
+    switchTab("aspAvatar");
+}
+
+// Add preview color names and bind the avatar controls
+function setupAvatarControls() {
     // Slot a color-name strip above the pose row showing the active avatar and background colors
     $aspColorNames = $(/*html*/`
         <div id="aspColorNames">
@@ -405,56 +479,9 @@ function setup() {
             </div>
         </div>
     `).insertBefore("#swRightColumnBonusContainer");
-    const origDisplayAvatar = StoreAvatarColumn.prototype.displayAvatar;
-    StoreAvatarColumn.prototype.displayAvatar = function () {
-        origDisplayAvatar.apply(this, arguments);
-        updateAspColorNames();
-    };
-    const origDisplayBackground = StoreAvatarColumn.prototype.displayBackground;
-    StoreAvatarColumn.prototype.displayBackground = function () {
-        origDisplayBackground.apply(this, arguments);
-        updateAspColorNames();
-    };
+
     updateAspColorNames();
 
-    // Setup tab handlers
-    $("#aspAvatarTabContainer").on("click", ".tab[data-tab]", event => {
-        switchTab(event.currentTarget.dataset.tab);
-    });
-    switchTab("aspAvatar");
-
-    // Global variables
-    $searchInput = $("#aspSearchInput");
-    $wishlist = $("#aspWishlistList");
-
-    // Setup modern filters handlers
-    $("#aspModernFiltersReset").on("click", function () {
-        $modernFilters.find(".asp-stf-row").each(function () {
-            const $row = $(this);
-            if ($row.attr("data-asp-stf-axis") === "costTier") {
-                $row.find(".asp-stf-tier").addClass("active");
-            }
-            else {
-                $row.find(".asp-stf-seg").removeClass("active");
-                $row.find('.asp-stf-seg[data-asp-stf-value="all"]').addClass("active");
-            }
-        });
-        applyAspStoreTopFilters();
-    });
-    $modernFilters.on("click", ".asp-stf-seg", function () {
-        const $btn = $(this);
-        const $row = $btn.closest(".asp-stf-row");
-        $row.find(".asp-stf-seg").removeClass("active");
-        $btn.addClass("active");
-        applyAspStoreTopFilters();
-    });
-    $modernFilters.on("click", ".asp-stf-tier", function () {
-        const $btn = $(this);
-        $btn.toggleClass("active");
-        applyAspStoreTopFilters();
-    });
-
-    // Setup utility buttons
     $("#aspRandomizeOptionsToggle").on("click", () => {
         $("#aspRandomizeOptionsPanel").slideToggle(100, () => {
             const open = $("#aspRandomizeOptionsPanel").is(":visible");
@@ -479,187 +506,20 @@ function setup() {
         const av = storeWindow.getAvatarFromAvatarId(bg.avatarId);
         if (av) openOutfitInStore(av.parentCharacter, av);
     });
-    $("#aspBuyAllBtn").on("click", () => {
-        bulkBuy(storeWindow.mainContainer.currentContent);
-    });
+}
 
-    // Setup avatar search filter
-    $searchInput.on("input", applyAvatarSearchFilter);
-    $("#aspSearchPrevBtn").on("click", () => navigateOutfitPage(-1));
-    $("#aspSearchNextBtn").on("click", () => navigateOutfitPage(1));
-    $searchInput.on("keydown", (e) => {
-        if (e.key === "Enter") {
-            e.preventDefault();
-            navigateOutfitPage(e.shiftKey ? -1 : 1);
-        }
-    });
-    storeWindow.mainContainer.addContentChangeListener(() => {
-        setTimeout(() => {
-            applyAvatarSearchFilter();
-            refreshWishlistTileButtons();
-        }, 0);
-    });
-    updateSearchPanel();
-
-    // Setup wishlist
-    buildAspStoreColorCatalogRankMap();
-    syncWishlistSortUi();
-    renderWishlist();
-    $("#aspWishlistSortMode").on("change", function () {
-        wishlistSort = { ...wishlistSort, mode: this.value };
-        if (!["catalog", "alpha", "tier"].includes(wishlistSort.mode)) wishlistSort.mode = "catalog";
-        saveSettings();
-        renderWishlist();
-    });
-    $("#aspWishlistSortDir").on("click", () => {
-        wishlistSort = { ...wishlistSort, ascending: !wishlistSort.ascending };
-        saveSettings();
-        syncWishlistSortUi();
-        renderWishlist();
-    });
-    $("#swContentAvatarContainer").on("click", ".asp-tile-wishlist-btn", function (e) {
-        const $tile = $(this).closest(".swAvatarTile");
-        if (!isWishlistableAvatarSkinTile($tile)) return;
-        const m = resolveStoreModelFromAvatarTile($tile);
-        const entry = { avatarId: m.avatar.avatarId, colorId: m.colorId };
-        const i = wishlistIndexOf(entry.avatarId, entry.colorId);
-        if (i >= 0) {
-            wishlist.splice(i, 1);
-            removeWishlistRowInDom(entry.avatarId, entry.colorId);
-        } else {
-            wishlist.push(entry);
-            insertWishlistRowAtSortedPosition(entry.avatarId, entry.colorId);
-        }
-        saveSettings();
-        refreshWishlistTileButtons();
-    });
-    $("#aspWishlistList").on("click", ".asp-wishlist-row-head", function () {
-        const $row = $(this).closest(".asp-wishlist-row");
-        const avatarId = Number($row.data("avatar-id"));
-        const colorId = Number($row.data("color-id"));
-        openWishlistSkinInStore(avatarId, colorId);
-    });
-    $("#aspWishlistList").on("click", ".asp-wishlist-buy", function (e) {
-        const $row = $(this).closest(".asp-wishlist-row");
-        const avatarId = Number($row.data("avatar-id"));
-        const colorId = Number($row.data("color-id"));
-        buyWishlistSkin(avatarId, colorId);
-    });
-    $("#aspWishlistList").on("click", ".asp-wishlist-remove", function (e) {
-        const $row = $(this).closest(".asp-wishlist-row");
-        const avatarId = Number($row.data("avatar-id"));
-        const colorId = Number($row.data("color-id"));
-        const index = wishlistIndexOf(avatarId, colorId);
-        if (index >= 0) {
-            wishlist.splice(index, 1);
-            saveSettings();
-            removeWishlistRowInDom(avatarId, colorId);
-            refreshWishlistTileButtons();
-        }
-    });
-
-    // Setup settings
-    $("#aspCssSettingsInfo").popover({
-        trigger: "hover",
-        delay: { show: 100, hide: 0 },
-        placement: "auto",
-        container: "#swRightColumn",
-        html: true,
-        content:
-            `<p>Use valid CSS <strong>length</strong> values with a unit. For example:</p>` +
-            `<ul><li>Avatar tile width: <code>200px</code></li><li>Avatar tile gap: <code>20px</code></li></ul>`,
-    });
-    $("#aspAvatarTileWidth").val(avatarTileWidth ?? "").on("change", function () {
-        avatarTileWidth = this.value;
-        saveSettings();
-        applyStyles();
-    });
-    $("#aspAvatarTileGap").val(avatarTileGap ?? "").on("change", function () {
-        avatarTileGap = this.value;
-        saveSettings();
-        applyStyles();
-    });
-    $("#aspAvatarInfoLogging")
-        .prop("checked", avatarInfoLogging)
-        .on("change", function () {
-            avatarInfoLogging = this.checked;
-            saveSettings();
-        });
-    $("#aspDisableBulkBuy")
-        .prop("checked", disableBulkBuy)
-        .on("change", function () {
-            disableBulkBuy = this.checked;
-            saveSettings();
-        });
-    $("#aspApplyStylesButton").on("click", () => {
-        applyStyles();
-    });
-    $("#aspLegacyFiltersToggle")
-        .prop("checked", legacyAvatarStoreFilters)
-        .on("change", function () {
-            legacyAvatarStoreFilters = this.checked;
-            saveSettings();
-            applyAspStoreTopPanelsMode();
-        });
-    $("#aspHideFilteredAvatars")
-        .prop("checked", hideFilteredAvatars)
-        .on("change", function () {
-            hideFilteredAvatars = this.checked;
-            saveSettings();
-            refreshAspStoreGridForFilterHide();
-        });
-    $("#aspSettingsExport").on("click", () => {
-        exportAvatarStorePlusData();
-    });
-    $("#aspSettingsImport").on("click", () => {
-        $("#aspSettingsImportFile").click();
-    });
-    $("#aspSettingsImportFile").on("change", async function () {
-        const file = this.files?.[0];
-        this.value = "";
-        if (!file) return;
-        try {
-            const json = JSON.parse(await file.text());
-            const r = applyAvatarStorePlusImportData(json);
-            if (!r.ok) throw new Error(r.message);
-            Swal.fire({ title: "Import complete", text: "Settings and wishlist were updated from the file.", icon: "success" });
-        }
-        catch (e) {
-            Swal.fire({ title: "Import failed", text: e.message || "Could not import the file.", icon: "error" });
-        }
-    });
-
-    // Setup click on store tiles to log info when enabled
-    $("#swContentAvatarContainer").on("click", ".swAvatarTile", function () {
-        if (!avatarInfoLogging) return;
-        const model = resolveStoreModelFromAvatarTile($(this));
-        if (!model) return;
-        const avatarName = model.avatar?.avatarName;
-        const outfitName = model.avatar?.outfitName;
-        const colorName = model.name;
-        const typeName = model.typeName;
-        const characterId = model.avatar?.parentCharacter?.characterId;
-        const avatarId = model.avatar?.avatarId;
-        const outfitId = model.avatar?.outfitId;
-        const colorId = model.colorId;
-        const backgroundId = model.backgroundId;
-        const title = `${avatarName} · ${outfitName} · ${colorName} · ${typeName}`;
-        const ids = `characterId: ${characterId}, avatarId: ${avatarId}, outfitId: ${outfitId}, colorId: ${colorId}, backgroundId: ${backgroundId}`;
-        console.log(title + "\n" + ids + "\n", model);
-    });
-
-    // Setup event listeners
-    new Listener("unlock avatar", () => {
-        syncWishlistBuyButtonsOwnedState();
-        updateSearchPanel();
-        legacyAvatarStoreFilters ? storeWindow.filterChangeEvent() : applyAspStoreTopFilters();
-    }).bindListener();
-    new Listener("emote unlocked", () => updateSearchPanel()).bindListener();
-    new Listener("emote locked", () => updateSearchPanel()).bindListener();
-    new Listener("background unlocked", () => updateSearchPanel()).bindListener();
-    new Listener("background locked", () => updateSearchPanel()).bindListener();
-    new Listener("decoration unlocked", () => updateSearchPanel()).bindListener();
-    new Listener("decoration locked", () => updateSearchPanel()).bindListener();
+// Refresh script state when AMQ changes the preview, content, or native filters
+function installStoreHooks() {
+    const origDisplayAvatar = StoreAvatarColumn.prototype.displayAvatar;
+    StoreAvatarColumn.prototype.displayAvatar = function () {
+        origDisplayAvatar.apply(this, arguments);
+        updateAspColorNames();
+    };
+    const origDisplayBackground = StoreAvatarColumn.prototype.displayBackground;
+    StoreAvatarColumn.prototype.displayBackground = function () {
+        origDisplayBackground.apply(this, arguments);
+        updateAspColorNames();
+    };
 
     // Show event-locked colors in the color grid (client filters them out of displayContent)
     // When hideFilteredAvatars is on, StoreMainContainer.displayContent drops non-matching tiles
@@ -689,50 +549,160 @@ function setup() {
 
     const origFilterChangeEvent = storeWindow.filterChangeEvent.bind(storeWindow);
     storeWindow.filterChangeEvent = function () {
+        if (!legacyAvatarStoreFilters) {
+            applyAspStoreTopFilters();
+            return;
+        }
+
         origFilterChangeEvent();
         if (hideFilteredAvatars) refreshAspStoreGridForFilterHide();
         applyAvatarSearchFilter();
     };
+}
+
+// Bind search, outfit navigation, and bulk purchase controls
+function setupSearch() {
+    $("#aspBuyAllBtn").on("click", () => {
+        bulkBuy(storeWindow.mainContainer.currentContent);
+    });
+
+    // Setup avatar search filter
+    $searchInput.on("input", applyAvatarSearchFilter);
+    $("#aspSearchPrevBtn").on("click", () => navigateOutfitPage(-1));
+    $("#aspSearchNextBtn").on("click", () => navigateOutfitPage(1));
+    $searchInput.on("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            navigateOutfitPage(e.shiftKey ? -1 : 1);
+        }
+    });
+    storeWindow.mainContainer.addContentChangeListener(() => {
+        setTimeout(() => {
+            applyAvatarSearchFilter();
+            refreshWishlistTileButtons();
+        }, 0);
+    });
+}
+
+// Bind wishlist sorting and item actions
+function setupWishlist() {
+    buildAspStoreColorCatalogRankMap();
+    syncWishlistSortUi();
+    renderWishlist();
+    $("#aspWishlistSortMode").on("change", function () {
+        wishlistSort = { ...wishlistSort, mode: this.value };
+        if (!["catalog", "alpha", "tier"].includes(wishlistSort.mode)) wishlistSort.mode = "catalog";
+        saveSettings();
+        renderWishlist();
+    });
+    $("#aspWishlistSortDir").on("click", () => {
+        wishlistSort = { ...wishlistSort, ascending: !wishlistSort.ascending };
+        saveSettings();
+        syncWishlistSortUi();
+        renderWishlist();
+    });
+    $("#aspWishlistList").on("click", ".asp-wishlist-row-head.clickAble", function () {
+        const $row = $(this).closest(".asp-wishlist-row");
+        const avatarId = Number($row.data("avatar-id"));
+        const colorId = Number($row.data("color-id"));
+        openWishlistSkinInStore(avatarId, colorId);
+    });
+    $("#aspWishlistList").on("click", ".asp-wishlist-buy", function (e) {
+        const $row = $(this).closest(".asp-wishlist-row");
+        const avatarId = Number($row.data("avatar-id"));
+        const colorId = Number($row.data("color-id"));
+        buyWishlistSkin(avatarId, colorId);
+    });
+    $("#aspWishlistList").on("click", ".asp-wishlist-remove", function (e) {
+        const $row = $(this).closest(".asp-wishlist-row");
+        const avatarId = Number($row.data("avatar-id"));
+        const colorId = Number($row.data("color-id"));
+        const index = wishlistIndexOf(avatarId, colorId);
+        if (index >= 0) {
+            wishlist.splice(index, 1);
+            saveSettings();
+            removeWishlistRowInDom(avatarId, colorId);
+            refreshWishlistTileButtons();
+        }
+    });
+}
+
+// Bind store preferences, backup controls, hotkeys, and debug logging
+function setupSettings() {
+    addHoverHelp($("#aspCssSettingsInfo"), {
+        delay: { show: 100, hide: 0 },
+        placement: "auto",
+        container: "#swRightColumn",
+        html: true,
+        content:
+            `<p>Use valid CSS <strong>length</strong> values with a unit. For example:</p>` +
+            `<ul><li>Avatar tile width: <code>200px</code></li><li>Avatar tile gap: <code>20px</code></li></ul>`,
+    });
+    bindTileDimension("#aspAvatarTileWidth", "avatarTileWidth", avatarTileWidth, (value) => { avatarTileWidth = value; });
+    bindTileDimension("#aspAvatarTileGap", "avatarTileGap", avatarTileGap, (value) => { avatarTileGap = value; });
+    $("#aspAvatarInfoLogging")
+        .prop("checked", avatarInfoLogging)
+        .on("change", function () {
+            avatarInfoLogging = this.checked;
+            saveSettings();
+        });
+    $("#aspDisableBulkBuy")
+        .prop("checked", disableBulkBuy)
+        .on("change", function () {
+            disableBulkBuy = this.checked;
+            saveSettings();
+        });
+    $("#aspLegacyFiltersToggle")
+        .prop("checked", legacyAvatarStoreFilters)
+        .on("change", function () {
+            legacyAvatarStoreFilters = this.checked;
+            saveSettings();
+            applyAspStoreTopPanelsMode();
+        });
+    $("#aspHideFilteredAvatars")
+        .prop("checked", hideFilteredAvatars)
+        .on("change", function () {
+            hideFilteredAvatars = this.checked;
+            saveSettings();
+            refreshAspStoreGridForFilterHide();
+        });
+    $("#aspSettingsExport").on("click", () => {
+        exportAvatarStorePlusData();
+    });
+    $("#aspSettingsImport").on("click", () => {
+        $("#aspSettingsImportFile").click();
+    });
+    $("#aspSettingsImportFile").on("change", importAvatarStorePlusData);
+
+    // Setup click on store tiles to log info when enabled
+    $("#swContentAvatarContainer").on("click", ".swAvatarTile", function () {
+        if (!avatarInfoLogging) return;
+        const model = resolveStoreModelFromAvatarTile($(this));
+        if (!model) return;
+        const avatarName = model.avatar?.avatarName;
+        const outfitName = model.avatar?.outfitName;
+        const colorName = model.name;
+        const typeName = model.typeName;
+        const characterId = model.avatar?.parentCharacter?.characterId;
+        const avatarId = model.avatar?.avatarId;
+        const outfitId = model.avatar?.outfitId;
+        const colorId = model.colorId;
+        const backgroundId = model.backgroundId;
+        const title = `${avatarName} · ${outfitName} · ${colorName} · ${typeName}`;
+        const ids = `characterId: ${characterId}, avatarId: ${avatarId}, outfitId: ${outfitId}, colorId: ${colorId}, backgroundId: ${backgroundId}`;
+        console.log(title + "\n" + ids + "\n", model);
+    });
 
     hotkeyController.renderTable(document.querySelector("#aspHotkeyTable tbody"));
 
     hotkeyController.start();
-
-    applyStyles();
-    AMQ_addScriptData({
-        name: "Avatar Store Plus",
-        author: "kempanator",
-        version: GM_info.script.version,
-        link: "https://github.com/kempanator/amq-scripts/raw/main/amqAvatarStorePlus.user.js",
-        description: `
-            <b>Adds new features to the avatar store:</b>
-            <ul>
-                <li>Improved filtering system</li>
-                <li>Option to hide filtered-out avatars instead of dimming them</li>
-                <li>Search avatar colors, jump to the next match</li>
-                <li>Display skin ownership counts</li>
-                <li>Bulk buy multiple skins on the current page</li>
-                <li>Wishlist for individual skins (click a heart on a tile)</li>
-                <li>Set a custom size for store avatar tiles</li>
-                <li>Randomize your current avatar and background</li>
-                <li>Unhide and fix filtering for event skins</li>
-            </ul>
-        `
-    });
 }
 
-// Switches between the original game's filter header and the Avatar Store Plus custom header
+// Switches filter headers and applies the filters that are now visible
 function applyAspStoreTopPanelsMode() {
-    if (legacyAvatarStoreFilters) {
-        $legacyFilters.show();
-        $modernFilters.hide();
-        storeWindow.filterChangeEvent();
-    }
-    else {
-        $legacyFilters.hide();
-        $modernFilters.show();
-        applyAspStoreTopFilters();
-    }
+    $legacyFilters.toggle(legacyAvatarStoreFilters);
+    $modernFilters.toggle(!legacyAvatarStoreFilters);
+    storeWindow.filterChangeEvent();
 }
 
 // Reads the current filter UI state from the ASP top-level filters
@@ -880,9 +850,10 @@ function normalizeSearchQuery(raw) {
     return String(raw ?? "").trim().toLowerCase();
 }
 
-// Same text+class haystack as used for filtering tiles (keeps view vs filter in sync)
+// Search the rendered text and stable classes of non-skin tiles
 function tileSearchHaystack($tile) {
-    return `${$tile.text()} ${$tile.attr("class") ?? ""}`
+    const classes = [...$tile[0].classList].filter((name) => name !== "asp-search-hidden");
+    return (`${$tile.text()} ${classes.join(" ")}`)
         .toLowerCase()
         .replace(/\s+/g, " ");
 }
@@ -908,46 +879,27 @@ function storeColorSearchHaystack(c) {
         .replace(/\s+/g, " ");
 }
 
-// Counts StoreColor entries in the catalog that pass current filters and whose haystack contains the query
-function countAllStoreSearchMatches(query) {
-    let count = 0;
-    for (const character of storeWindow.topBar.characters) {
-        for (const avatar of character.avatars) {
-            for (const color of avatar.colors) {
-                if (!color.inFilter) continue;
-                if (!query || storeColorSearchHaystack(color).includes(query)) {
-                    count++;
-                }
-            }
-        }
-    }
-    return count;
+// Match an eligible skin against the same query in the grid, catalog, and checkout
+function storeColorMatchesSearch(color, query) {
+    return color.inFilter && (!query || storeColorSearchHaystack(color).includes(query));
 }
 
-/**
- * Ordered list of { character, avatar } outfit pages that pass current filters
- * With a query, only outfits with a matching in-filter color are included; without a query, every
- * in-filter outfit is a page. Prev/next steps between outfits (sub-pages), not only between characters
- */
-function getOutfitPages(query) {
-    query = normalizeSearchQuery(query);
+// Collect matching skin and outfit counts in a single catalog pass
+function readCatalogSearch(query) {
     const pages = [];
+    let matchCount = 0;
     for (const character of storeWindow.topBar.characters) {
         for (const avatar of character.avatars) {
             if (!avatar.inFilter) continue;
-            if (!query) {
-                pages.push({ character, avatar });
-                continue;
-            }
+            let matches = 0;
             for (const color of avatar.colors) {
-                if (color.inFilter && storeColorSearchHaystack(color).includes(query)) {
-                    pages.push({ character, avatar });
-                    break;
-                }
+                if (storeColorMatchesSearch(color, query)) matches++;
             }
+            matchCount += matches;
+            if (!query || matches) pages.push({ character, avatar });
         }
     }
-    return pages;
+    return { pages, matchCount };
 }
 
 // Opens the character and drills into this outfit’s color grid (not the main outfit preview page)
@@ -985,7 +937,7 @@ function kickStoreLazyLoadsAfterLayout() {
 
 // Prev/next: opens another outfit’s color grid (filtered by search if active) and reapplies the search filter
 function navigateOutfitPage(delta) {
-    const pages = getOutfitPages($searchInput.val());
+    const { pages } = readCatalogSearch(normalizeSearchQuery($searchInput.val()));
     if (!pages.length) return;
     const index = pages.findIndex((p) => p.avatar.$topIcon?.hasClass?.("selected"));
     if (index < 0) {
@@ -1009,41 +961,48 @@ function isAvatarSkinColorRow(model) {
     return true;
 }
 
-// Heart control only on `StoreAvatarTile` color swatches (excludes `previewTile`, `emoteLayout`, backgrounds, decorations)
-function isWishlistableAvatarSkinTile($tile) {
-    if (!$tile?.length) return false;
-    if (storeWindow.inBackgroundMode) return false;
-    if ($tile.hasClass("emoteLayout") || $tile.hasClass("previewTile")) return false;
-    if (!$tile.hasClass("avatarTile")) return false;
-    return isAvatarSkinColorRow(resolveStoreModelFromAvatarTile($tile));
+// Toggle one wishlist entry and update its row and tile button
+function toggleWishlistSkin(model) {
+    const entry = { avatarId: model.avatar.avatarId, colorId: model.colorId };
+    const index = wishlistIndexOf(entry.avatarId, entry.colorId);
+    if (index >= 0) {
+        wishlist.splice(index, 1);
+        removeWishlistRowInDom(entry.avatarId, entry.colorId);
+    }
+    else {
+        wishlist.push(entry);
+        insertWishlistRowAtSortedPosition(entry.avatarId, entry.colorId);
+    }
+    saveSettings();
+    refreshWishlistTileButtons();
 }
 
-/**
- * Injects/updates one heart per color swatch; keeps wishlisted in sync
- * Wishlist-row buy-button state is not touched here; it only changes on unlock,
- * which is handled by the "unlock avatar" listener
- */
+// Inject or update hearts on avatar color tiles
 function refreshWishlistTileButtons() {
     $("#swContentAvatarContainer .swAvatarTile").each(function () {
         const $tile = $(this);
-        if (!isWishlistableAvatarSkinTile($tile)) {
-            $tile.find(".asp-tile-wishlist-btn").remove();
+        let $button = $tile.find(".asp-tile-wishlist-btn");
+        const model = resolveStoreModelFromAvatarTile($tile);
+        if (!$tile.hasClass("avatarTile") || $tile.hasClass("emoteLayout") || $tile.hasClass("previewTile") || !isAvatarSkinColorRow(model)) {
+            $button.remove();
             return;
         }
-        let $btn = $tile.find(".asp-tile-wishlist-btn");
-        if (!$btn.length) {
-            $btn = $(/*html*/`
-                <div class="asp-tile-wishlist-btn clickAble" title="Add to wishlist">
+
+        if (!$button.length) {
+            $button = $(/*html*/`
+                <button type="button" class="asp-tile-wishlist-btn clickAble">
                     <i class="fa fa-heart" aria-hidden="true"></i>
-                </div>
+                </button>
             `);
-            $tile.append($btn);
+            $button.on("click", (event) => {
+                event.stopPropagation();
+                toggleWishlistSkin(model);
+            });
+            $tile.append($button);
         }
-        const model = resolveStoreModelFromAvatarTile($tile);
+
         const on = wishlistIndexOf(model.avatar.avatarId, model.colorId) >= 0;
-        $btn
-            .toggleClass("wishlisted", on)
-            .attr("title", on ? "Remove from wishlist" : "Add to wishlist");
+        $button.toggleClass("wishlisted", on).attr("title", on ? "Remove from wishlist" : "Add to wishlist");
     });
 }
 
@@ -1089,6 +1048,7 @@ function wishlistIndexOf(avatarId, colorId) {
 // Programmatically opens that outfit’s color list in the game store (no tab or scroll change from script)
 function openWishlistSkinInStore(avatarId, colorId) {
     const storeColor = findStoreColorInCatalog(avatarId, colorId);
+    if (!storeColor) return;
     const avatar = storeColor.avatar;
     const parent = avatar.parentCharacter;
     openOutfitInStore(parent, avatar);
@@ -1105,78 +1065,44 @@ function avatarHeadUrl(a, colorName) {
     );
 }
 
-/**
- * Build `priceItems` like `storeAvatarColumn` unlock (avatar + this color only), for `storePriceModal.showAvatar`
- * @returns {{ priceItems: object[], avatarId: number, colorId: number } | null}
- */
-function buildAvatarUnlockPriceItemsFromStoreColor(c) {
-    const a = c.avatar;
-    const ch = a.parentCharacter;
-    if (!ch) return null;
-    const av = storeWindow.getAvatar(ch.characterId, a.avatarId);
-    if (!av) return null;
+// Build the charge lines shared by wishlist checkout and bulk purchase estimates
+function getAvatarUnlockPriceItems(color, outfitUnlocked = color.avatar.unlocked) {
+    const avatar = color.avatar;
     const priceItems = [];
-    let avatarId;
-    let colorId;
-
-    if (!av.unlocked) {
+    if (!outfitUnlocked && (avatar.ticketTier || !color.ticketTier)) {
         priceItems.push({
-            name: av.outfitName + " " + av.avatarName,
-            hidePrice: true,
-            bold: true,
+            name: localizationHandler.translate("avatar_window.unlock_checkout.skin_entry", { name: capitalizeMajorWords(avatar.defaultColorName) }),
+            notePrice: avatar.notePrice,
+            realMoneyPrice: avatar.realMoneyPrice,
+            patreonTierToUnlock: avatar.patreonTierToUnlock,
+            rhythmPrice: TICKET_TIER_RHYTHM_PRICES[avatar.ticketTier],
         });
-
-        if (av.ticketTier || !c.ticketTier) {
-            priceItems.push({
-                name: localizationHandler.translate("avatar_window.unlock_checkout.skin_entry", { name: capitalizeMajorWords(av.defaultColorName) }),
-                notePrice: av.notePrice,
-                realMoneyPrice: av.realMoneyPrice,
-                patreonTierToUnlock: av.patreonTierToUnlock,
-                rhythmPrice: TICKET_TIER_RHYTHM_PRICES[av.ticketTier],
-            });
-        }
-        if (!c.defaultColor) {
-            priceItems.push({
-                name: localizationHandler.translate("avatar_window.unlock_checkout.version_entry", { name: capitalizeMajorWords(c.name) }),
-                notePrice: c.colorPrice,
-                rhythmPrice: TICKET_TIER_RHYTHM_PRICES[c.ticketTier],
-            });
-        }
-        avatarId = a.avatarId;
-        colorId = c.colorId;
     }
-    else if (!av.getColorUnlocked(c.colorId)) {
+    if (outfitUnlocked || !color.defaultColor) {
         priceItems.push({
-            name: av.outfitName + " " + av.avatarName,
-            hidePrice: true,
-            bold: true,
+            name: localizationHandler.translate("avatar_window.unlock_checkout.version_entry", { name: capitalizeMajorWords(color.name) }),
+            notePrice: color.colorPrice,
+            rhythmPrice: TICKET_TIER_RHYTHM_PRICES[color.ticketTier],
         });
-        priceItems.push({
-            name: localizationHandler.translate("avatar_window.unlock_checkout.version_entry", { name: capitalizeMajorWords(c.name) }),
-            notePrice: c.colorPrice,
-            rhythmPrice: TICKET_TIER_RHYTHM_PRICES[c.ticketTier],
-        });
-        avatarId = a.avatarId;
-        colorId = c.colorId;
     }
-    else {
-        return null;
-    }
-
-    if (!priceItems.length) return null;
-    return { priceItems, avatarId, colorId };
+    return priceItems;
 }
 
-// Shows the default AMQ price modal for a wishlist row’s unlock (or errors if not purchasable)
+// Show AMQ's regular checkout for a wishlist skin
 function buyWishlistSkin(avatarId, colorId) {
-    const c = findStoreColorInCatalog(avatarId, colorId);
-    const reason = wishlistBuyBlockReason(c);
+    const color = findStoreColorInCatalog(avatarId, colorId);
+    const reason = wishlistBuyBlockReason(color);
     if (reason) {
         Swal.fire({ title: reason, icon: "info" });
         return;
     }
-    const built = buildAvatarUnlockPriceItemsFromStoreColor(c);
-    storePriceModal.showAvatar(built.priceItems, built.avatarId, built.colorId);
+
+    const priceItems = [{
+        name: color.avatar.outfitName + " " + color.avatar.avatarName,
+        hidePrice: true,
+        bold: true,
+    }, ...getAvatarUnlockPriceItems(color)];
+    storePriceModal.showAvatar(priceItems, avatarId, colorId);
 }
 
 /**
@@ -1199,7 +1125,7 @@ function wishlistSkinStringsFromColor(c) {
  */
 function wishlistRowHtmlFromIds(avatarId, colorId) {
     const c = findStoreColorInCatalog(avatarId, colorId);
-    const { nameText, colorText } = wishlistSkinStringsFromColor(c);
+    const { nameText, colorText } = c ? wishlistSkinStringsFromColor(c) : { nameText: "Skin not in catalog", colorText: "" };
     const k = `${avatarId}:${colorId}`; // unique key for the wishlist row
     const reason = wishlistBuyBlockReason(c);
     const buyTitle = reason || "Buy this skin";
@@ -1311,7 +1237,7 @@ function syncWishlistSortUi() {
 function attachWishlistRowHead($row, c) {
     const $head = $row.find(".asp-wishlist-row-head");
     if (!c?.avatar) {
-        $head.addClass("asp-wishlist-row-head--empty").attr("title", "Skin not in catalog").html('<i class="fa fa-user" aria-hidden="true"></i>');
+        $head.removeClass("clickAble").addClass("asp-wishlist-row-head--empty").attr("title", "Skin not in catalog").html('<i class="fa fa-user" aria-hidden="true"></i>');
         return;
     }
     $head.removeClass("asp-wishlist-row-head--empty").attr("title", "Open this skin in the store").addClass("clickAble");
@@ -1552,18 +1478,16 @@ function renderContextBreakdown(breakdown) {
 // Refreshes match counts, page indicator, nav button enabled state, and the context (name + owned + breakdown) panel
 function updateSearchPanel() {
     const query = normalizeSearchQuery($searchInput.val());
-    const pages = getOutfitPages(query);
+    const { pages, matchCount } = readCatalogSearch(query);
     const $tiles = $("#swContentAvatarContainer .swAvatarTile");
 
     // Matches / skins line (catalog totals respect current top filters via inFilter)
     if (query) {
         const visibleMatches = $tiles.not(".asp-search-hidden").length;
-        const storeMatches = countAllStoreSearchMatches(query);
-        $("#aspSearchMatches").html(`Matches: <b>${visibleMatches}</b> here · <b>${storeMatches}</b> in store`);
+        $("#aspSearchMatches").html(`Matches: <b>${visibleMatches}</b> here · <b>${matchCount}</b> in store`);
     }
     else {
-        const catalogTotal = countAllStoreSearchMatches("");
-        $("#aspSearchMatches").html(`Skins: <b>${$tiles.length}</b> here · <b>${catalogTotal}</b> in store`);
+        $("#aspSearchMatches").html(`Skins: <b>${$tiles.length}</b> here · <b>${matchCount}</b> in store`);
     }
 
     // Page line
@@ -1584,7 +1508,7 @@ function updateSearchPanel() {
     renderContextBreakdown(ctx.breakdown);
 }
 
-// Substring match on tile footer text + class names; also requires the tile's model to pass top filters
+// Filter skin and outfit tiles using catalog data, and other store tiles using their rendered text
 function applyAvatarSearchFilter() {
     const query = normalizeSearchQuery($searchInput.val());
     const $tiles = $("#swContentAvatarContainer .swAvatarTile");
@@ -1593,13 +1517,22 @@ function applyAvatarSearchFilter() {
         updateSearchPanel();
         return;
     }
+
+    const models = new Map(storeWindow.mainContainer.currentContent.map((model) => [model.$content[0], model]));
     $tiles.each(function () {
         const $tile = $(this);
-        const model = resolveStoreModelFromAvatarTile($tile);
-        // StoreColor / StoreAvatar use inFilter; other tile types (emotes, etc.) stay text-only
-        const passesFilter = model?.inFilter !== false;
-        const hay = tileSearchHaystack($tile);
-        $tile.toggleClass("asp-search-hidden", !passesFilter || !hay.includes(query));
+        const model = models.get(this);
+        let matches;
+        if (model instanceof StoreColor) {
+            matches = storeColorMatchesSearch(model, query);
+        }
+        else if (model instanceof StoreAvatar) {
+            matches = model.inFilter && model.colors.some((color) => storeColorMatchesSearch(color, query));
+        }
+        else {
+            matches = model?.inFilter !== false && tileSearchHaystack($tile).includes(query);
+        }
+        $tile.toggleClass("asp-search-hidden", !matches);
     });
     updateSearchPanel();
 }
@@ -1609,230 +1542,174 @@ function getAllStoreColors() {
     return storeWindow.getAllAvatars().flatMap((avatar) => avatar.colors);
 }
 
-/**
- * Notes + rhythm for one bulk step (recolor-only when outfit already “bought” in sim)
- */
-function noteAndRhythmCostForSingleUnlock(av, c, outfitUnlocked) {
-    let notes = 0;
-    let rhythm = 0;
-    if (!outfitUnlocked) {
-        if (av.ticketTier || !c.ticketTier) {
-            notes += Number(av.notePrice) || 0;
-            rhythm += TICKET_TIER_RHYTHM_PRICES[av.ticketTier] || 0;
-        }
-        if (!c.defaultColor) {
-            notes += Number(c.colorPrice) || 0;
-            rhythm += TICKET_TIER_RHYTHM_PRICES[c.ticketTier] || 0;
-        }
-    }
-    else {
-        notes += Number(c.colorPrice) || 0;
-        rhythm += TICKET_TIER_RHYTHM_PRICES[c.ticketTier] || 0;
-    }
-    return { notes, rhythm };
-}
-
-/**
- * Minimum notes + rhythm if you always pick notes when that checkout line has a note price
- * Lines with 0 notes but a rhythm price require rhythm — both minima apply across the batch
- */
-function minNotesAndRhythmPreferNotesPerUnlock(av, c, outfitUnlocked) {
-    let minN = 0;
-    let minR = 0;
-    const addLine = (notePrice, tierId) => {
-        const n = Number(notePrice) || 0;
-        const r = TICKET_TIER_RHYTHM_PRICES[tierId] || 0;
-        if (n > 0) minN += n;
-        else if (r > 0) minR += r;
-    };
-    if (!outfitUnlocked) {
-        if (av.ticketTier || !c.ticketTier) {
-            addLine(av.notePrice, av.ticketTier);
-        }
-        if (!c.defaultColor) {
-            addLine(c.colorPrice, c.ticketTier);
-        }
-    }
-    else {
-        addLine(c.colorPrice, c.ticketTier);
-    }
-    return { minN, minR };
-}
-
-/**
- * Sends one `unlock avatar` command and resolves after the matching `unlock avatar` socket payload
- * (so bulk buys don’t stack commands before the server / client finish the previous unlock)
- */
+// Wait for an unlock response that can be matched to the requested skin
 function sendUnlockAvatarAndWait(avatarId, colorId, timeoutMs = 10000) {
     return new Promise((resolve, reject) => {
-        let listener;
-        const timer = setTimeout(() => {
-            if (listener?.bound) listener.unbindListener();
-            reject(new Error("Timed out waiting for unlock confirmation"));
-        }, timeoutMs);
-
-        listener = new Listener("unlock avatar", (payload) => {
-            if (!payload.succ) {
-                clearTimeout(timer);
-                listener.unbindListener();
-                reject(new Error(String(payload.error ?? "Unlock failed")));
-                return;
+        let timer;
+        const listener = new Listener("unlock avatar", (payload) => {
+            if (payload.succ) {
+                if (payload.unlockedAvatars?.some((skin) => skin.avatarId === avatarId && skin.colorId === colorId)) {
+                    finish();
+                }
             }
-            const unlocked = payload.unlockedAvatars || [];
-            const inPayload = unlocked.some((u) => u.avatarId === avatarId && u.colorId === colorId);
-            const storeColor = findStoreColorInCatalog(avatarId, colorId);
-            if (inPayload || storeColor?.unlocked) {
-                clearTimeout(timer);
-                listener.unbindListener();
-                resolve(payload);
+            else if (payload.avatarId === avatarId && payload.colorId === colorId) {
+                finish(new Error(String(payload.error ?? "Unlock failed")));
             }
         });
+        const finish = (error) => {
+            clearTimeout(timer);
+            listener.unbindListener();
+            if (error) reject(error);
+            else resolve();
+        };
+
         listener.bindListener();
-
-        socket.sendCommand({
-            type: "avatar",
-            command: "unlock avatar",
-            data: { avatarId, colorId },
-        });
+        timer = setTimeout(() => finish(new Error("No matching unlock confirmation arrived. Check ownership before retrying.")), timeoutMs);
+        try {
+            socket.sendCommand({
+                type: "avatar",
+                command: "unlock avatar",
+                data: { avatarId, colorId },
+            });
+        }
+        catch (error) {
+            finish(error);
+        }
     });
 }
 
-/**
- * Bulk-unlock every `candidates` row in an order that matches client pricing
- * `candidates` are StoreColors on one outfit’s grid
- */
-function bulkBuy(candidates) {
-    if (!candidates) return;
-    candidates = candidates.filter((c) => c.unlocked === false && c.inFilter && c.active && c.avatar?.active);
-    if (!candidates.length) {
-        const inColorGridView = storeWindow.mainContainer.currentContent[0]?.constructor?.name === "StoreColor";
-        Swal.fire({
-            title: "Nothing to buy",
-            text: inColorGridView
-                ? "Everything here is already owned, marked unavailable, or hidden by filters."
-                : "You are not viewing an outfit's color list.",
-            icon: "info",
-        });
+// Format the skins in a purchase or result without inserting catalog text as HTML
+function bulkBuySkinList(colors, prerequisite) {
+    if (!colors.length) return "";
+    const rows = colors.map((color) => {
+        const suffix = color === prerequisite ? " (required default skin)" : "";
+        return `<li>${escapeHtml(capitalizeMajorWords(color.name))}${suffix}</li>`;
+    });
+    return `<ul class="asp-bulk-skin-list">${rows.join("")}</ul>`;
+}
+
+// Confirm and unlock the matching skins on a single outfit page
+async function bulkBuy(content) {
+    const $buyButton = $("#aspBuyAllBtn");
+    if ($buyButton.prop("disabled")) return;
+
+    if (!(content[0] instanceof StoreColor)) {
+        Swal.fire({ title: "Nothing to buy", text: "Open an outfit’s color list first.", icon: "info" });
         return;
     }
-    const avatar = candidates[0].avatar; // StoreAvatar object for the outfit on this page
-    if (!avatar) return;
-    let ordered;
 
-    if (avatar.unlocked) { // Default color is already unlocked
-        ordered = [...candidates];
+    const avatar = content[0].avatar;
+    const query = normalizeSearchQuery($searchInput.val());
+    const colors = content.filter((color) => color instanceof StoreColor && color.avatar === avatar
+        && !wishlistBuyBlockReason(color) && storeColorMatchesSearch(color, query));
+    if (!colors.length) {
+        Swal.fire({ title: "Nothing to buy", text: "No unowned, available skins match the current search and filters.", icon: "info" });
+        return;
     }
-    else { // Ensures the default color is bought first
-        const defaultColor = candidates.find((c) => c.colorId === avatar.defaultColorId);
-        if (!defaultColor) {
-            Swal.fire({
-                title: "Cannot bulk buy",
-                text: "This outfit's default color is unowned and filtered out. Please include it and try again.",
-                icon: "info",
-            });
+
+    let prerequisite;
+    if (!avatar.unlocked) {
+        const defaultColor = avatar.getColor(avatar.defaultColorId);
+        const reason = wishlistBuyBlockReason(defaultColor);
+        if (reason) {
+            Swal.fire({ title: "Cannot bulk buy", text: `Required default skin: ${reason}.`, icon: "info" });
             return;
         }
-        const others = candidates.filter((c) => c.colorId !== avatar.defaultColorId);
-        ordered = [defaultColor, ...others];
+        const defaultIndex = colors.indexOf(defaultColor);
+        if (defaultIndex >= 0) colors.splice(defaultIndex, 1);
+        else prerequisite = defaultColor;
+        colors.unshift(defaultColor);
     }
 
-    let outfitUnlocked = avatar.unlocked;
     let noteTotal = 0;
     let rhythmTotal = 0;
-    let minNotesNeed = 0;
-    let minRhythmNeed = 0;
-    for (const c of ordered) {
-        const { notes, rhythm } = noteAndRhythmCostForSingleUnlock(avatar, c, outfitUnlocked);
-        noteTotal += notes;
-        rhythmTotal += rhythm;
-        const { minN, minR } = minNotesAndRhythmPreferNotesPerUnlock(avatar, c, outfitUnlocked);
-        minNotesNeed += minN;
-        minRhythmNeed += minR;
-        if (!outfitUnlocked) outfitUnlocked = true;
+    let outfitUnlocked = avatar.unlocked;
+    for (const color of colors) {
+        for (const item of getAvatarUnlockPriceItems(color, outfitUnlocked)) {
+            const patreonUnlocked = item.patreonTierToUnlock > 0 && item.patreonTierToUnlock <= patreon.backerLevel;
+            if (item.realMoneyPrice > 0 && !patreonUnlocked) {
+                Swal.fire({ title: "Use regular checkout", text: "This outfit requires a real-money purchase.", icon: "info" });
+                return;
+            }
+            noteTotal += Number(item.notePrice) || 0;
+            rhythmTotal += Number(item.rhythmPrice) || 0;
+        }
+        outfitUnlocked = true;
     }
 
-    const notesBal = xpBar.currentCreditCount || 0;
-    const rhythmBal = storeWindow.rhythm || 0;
-    const shortNotes = minNotesNeed > 0 && notesBal < minNotesNeed;
-    const shortRhythm = minRhythmNeed > 0 && rhythmBal < minRhythmNeed;
-    if (shortNotes || shortRhythm) {
-        const need = [];
-        if (shortNotes) {
-            need.push(
-                `<p>You need at least <b>${minNotesNeed.toLocaleString()}</b> notes for this purchase<br>(you have <b>${notesBal.toLocaleString()}</b>).</p>`
-            );
-        }
-        if (shortRhythm) {
-            need.push(
-                `<p>You need at least <b>${minRhythmNeed.toLocaleString()}</b> rhythm for this purchase<br>(you have <b>${rhythmBal.toLocaleString()}</b>).</p>`
-            );
-        }
+    const notesBalance = xpBar.currentCreditCount || 0;
+    const rhythmBalance = storeWindow.rhythm || 0;
+    if (noteTotal > notesBalance || rhythmTotal > rhythmBalance) {
         Swal.fire({
             title: "Not enough notes or rhythm",
-            html: `<p>Buy: <b>${candidates.length} skins</b></p>` + need.join(""),
+            text: `This purchase needs ${noteTotal.toLocaleString()} notes and ${rhythmTotal.toLocaleString()} rhythm. You have ${notesBalance.toLocaleString()} notes and ${rhythmBalance.toLocaleString()} rhythm.`,
             icon: "error",
         });
         return;
     }
 
-    const costLines = [];
-    if (noteTotal > 0) costLines.push(`Total notes: <b>${noteTotal.toLocaleString()}</b>`);
-    if (rhythmTotal > 0) costLines.push(`Total rhythm: <b>${rhythmTotal.toLocaleString()}</b>`);
-    if (!costLines.length) costLines.push(`Total: <b>0</b> notes / rhythm`);
-
-    const balLines = [];
-    if (noteTotal > 0) balLines.push(`Your notes: <b>${notesBal.toLocaleString()}</b>`);
-    if (rhythmTotal > 0) balLines.push(`Your rhythm: <b>${rhythmBal.toLocaleString()}</b>`);
-
-    const summaryHtml =
-        `<p>Unlocks: <b>${candidates.length} skins</b></p>` +
-        costLines.map((line) => `<p>${line}</p>`).join("") +
-        balLines.map((line) => `<p>${line}</p>`).join("") +
-        (disableBulkBuy ? `<p class="asp-sw-warn"><b>Bulk buy disabled (dry run):</b> this will only log to the console.</p>` : "");
-
-    Swal.fire({
-        title: "Buy all on this page?",
-        html: summaryHtml,
-        icon: "warning",
-        showCancelButton: true,
-        focusCancel: true,
-        confirmButtonText: "Confirm",
-        cancelButtonText: "Cancel",
-    }).then(async (result) => {
+    const outfitName = escapeHtml(`${avatar.outfitName} ${avatar.avatarName}`);
+    const cost = `${noteTotal.toLocaleString()} notes and ${rhythmTotal.toLocaleString()} rhythm`;
+    const dryRun = disableBulkBuy;
+    $buyButton.prop("disabled", true);
+    try {
+        const result = await Swal.fire({
+            title: "Review bulk purchase",
+            html: `<p><b>${outfitName}</b> · ${colors.length} skins · ${cost}</p>`
+                + `<p>Balance: ${notesBalance.toLocaleString()} notes and ${rhythmBalance.toLocaleString()} rhythm</p>`
+                + bulkBuySkinList(colors, prerequisite)
+                + (dryRun ? '<p class="asp-sw-warn">Dry run. No currency will be spent.</p>' : ""),
+            icon: "warning",
+            showCancelButton: true,
+            focusCancel: true,
+            confirmButtonText: dryRun ? "Log purchase" : "Buy skins",
+        });
         if (!result.isConfirmed) return;
-        if (disableBulkBuy) {
-            console.log("[Avatar Store Plus] Bulk buy dry run");
-            ordered.forEach((color, index) => {
-                const a = color.avatar;
-                console.log(`  ${index + 1}. ${a.avatarName} · ${a.outfitName} · ${color.name}`, {
-                    avatarId: a.avatarId,
-                    colorId: color.colorId,
-                    notePrice: color.notePrice,
-                    colorPrice: color.colorPrice,
-                    ticketTier: color.ticketTier,
-                });
-            });
-            console.log("Estimated totals — notes:", noteTotal, "rhythm:", rhythmTotal);
+        if (dryRun) {
+            console.log("[Avatar Store Plus] Bulk buy dry run", { noteTotal, rhythmTotal });
+            console.table(colors.map((color) => ({
+                avatarId: avatar.avatarId,
+                colorId: color.colorId,
+                name: color.name,
+            })));
             return;
         }
 
-        for (let i = 0; i < ordered.length; i++) {
-            const color = ordered[i];
-            const avatarId = color.avatar.avatarId;
-            const colorId = color.colorId;
+        const purchased = [];
+        const skipped = [];
+        for (const color of colors) {
+            await new Promise((resolve) => setTimeout(resolve, BULK_BUY_DELAY_MS));
+            if (color.unlocked) {
+                skipped.push(color);
+                continue;
+            }
+
             try {
-                await new Promise((resolve) => setTimeout(resolve, BULK_BUY_DELAY_MS));
-                await sendUnlockAvatarAndWait(avatarId, colorId);
-            } catch (err) {
-                Swal.fire({
+                await sendUnlockAvatarAndWait(avatar.avatarId, color.colorId);
+                purchased.push(color);
+            }
+            catch (error) {
+                const remaining = colors.length - purchased.length - skipped.length - 1;
+                await Swal.fire({
                     title: "Bulk buy stopped",
-                    text: String(err?.message ?? err),
+                    html: `<p>Stopped at <b>${escapeHtml(capitalizeMajorWords(color.name))}</b>. ${escapeHtml(error.message)}</p>`
+                        + `<p>${purchased.length} purchased, ${skipped.length} already owned, ${remaining} still in the queue.</p>`
+                        + bulkBuySkinList(purchased),
                     icon: "error",
                 });
                 return;
             }
         }
-    });
+
+        await Swal.fire({
+            title: "Bulk buy complete",
+            html: `<p>${purchased.length} purchased, ${skipped.length} already owned.</p>` + bulkBuySkinList(purchased),
+            icon: "success",
+        });
+    }
+    finally {
+        $buyButton.prop("disabled", false);
+    }
 }
 
 // Random `StoreColor` among skins currently allowed by filters
@@ -1972,6 +1849,27 @@ function resolveStoreModelFromAvatarTile($tile) {
     return content[index] ?? null;
 }
 
+// Refresh each store view after AMQ has updated the corresponding ownership data
+function bindStoreOwnershipListeners() {
+    bindGameListener("unlock avatar", syncWishlistBuyButtonsOwnedState, { afterClient: true });
+    bindGameListener("lock avatar", syncWishlistBuyButtonsOwnedState, { afterClient: true });
+    bindGameListener("emote unlocked", updateSearchPanel, { afterClient: true });
+    bindGameListener("emote locked", updateSearchPanel, { afterClient: true });
+    bindGameListener("background unlocked", updateSearchPanel, { afterClient: true });
+    bindGameListener("background locked", updateSearchPanel, { afterClient: true });
+    bindGameListener("decoration unlocked", updateSearchPanel, { afterClient: true });
+    bindGameListener("decoration locked", updateSearchPanel, { afterClient: true });
+}
+
+// Bind a game event, optionally waiting for AMQ's synchronous handlers to finish
+function bindGameListener(eventName, handler, { afterClient = false } = {}) {
+    const callback = afterClient
+        ? data => queueMicrotask(() => handler(data))
+        : handler;
+
+    new Listener(eventName, callback).bindListener();
+}
+
 // Short tier label from amq-client `typeKey` (avatar_window.avatar_states.*)
 function tierShortLabelFromTypeKey(typeKey) {
     if (!typeKey || typeof typeKey !== "string") return "?";
@@ -1981,6 +1879,29 @@ function tierShortLabelFromTypeKey(typeKey) {
     if (typeKey.includes("exclusive")) return "exclusive";
     if (typeKey.includes("standard")) return "standard";
     return typeKey;
+}
+
+// Show hints on hover and dismiss them before a click can act on the UI
+function addHoverHelp($controls, options = {}) {
+    return $controls.popover({
+        placement: "bottom",
+        container: "#gameContainer",
+        animation: false,
+        ...options,
+        trigger: "hover"
+    }).each(function () {
+        const $control = $(this);
+        // Use Bootstrap's hover exit to cancel any delayed show as well
+        const dismiss = () => $control.triggerHandler("mouseleave.popover");
+        $control.on("mouseenter.amqHoverHelp", () => {
+            $control.attr("data-amq-hover-help-active", "");
+            document.addEventListener("click", dismiss, true);
+        });
+        $control.on("hide.bs.popover.amqHoverHelp", () => {
+            $control.removeAttr("data-amq-hover-help-active");
+            document.removeEventListener("click", dismiss, true);
+        });
+    });
 }
 
 // Select a tab and show its matching section
@@ -1994,7 +1915,7 @@ function switchTab(tabKey) {
     if (tabKey === "aspSearch") {
         queueMicrotask(updateSearchPanel);
     }
-    // Wishlist animations only change when entering or leaving the tab.
+    // Wishlist animations only change when entering or leaving the tab
     const isWishlist = tabKey === "aspWishlist";
     if (isWishlist !== wasWishlist) {
         const method = isWishlist ? "handleDisplayed" : "handleDetatched";
@@ -2089,15 +2010,22 @@ class HotkeyController {
         this.editors.clear();
     }
 
-    setBindings(value) {
+    // Prepare bindings for a backup restore without changing live settings
+    normalizeImportedBindings(value) {
         const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-        this.stopRecording();
-
-        for (const [action] of this.entries) {
-            this.bindings[action] = Object.hasOwn(imported, action)
+        const bindings = {};
+        for (const [action, fallback] of Object.entries(this.defaults)) {
+            bindings[action] = Object.hasOwn(imported, action)
                 ? HotkeyController.normalizeBinding(imported[action])
-                : { ...this.defaults[action] };
+                : { ...fallback };
         }
+        return bindings;
+    }
+
+    setBindings(value) {
+        const bindings = this.normalizeImportedBindings(value);
+        this.stopRecording();
+        Object.assign(this.bindings, bindings);
         this.refreshEditors();
     }
 
@@ -2105,14 +2033,14 @@ class HotkeyController {
         if (this.recording || !this.isSupportedEvent(event)) return;
         const key = HotkeyController.normalizeKey(event.key);
 
-        // All matches intentionally run, including while typing and on repeated keydowns
+        // Run all enabled matches, including while typing
         for (const [action, definition] of this.entries) {
             const binding = this.bindings[action];
             if (!binding.key || binding.key !== key) continue;
             if (binding.ctrl !== event.ctrlKey) continue;
             if (binding.alt !== event.altKey) continue;
             if (binding.shift !== event.shiftKey) continue;
-            if (definition.enabled && !definition.enabled()) continue;
+            if (definition.enabled && !definition.enabled(event)) continue;
 
             event.preventDefault();
             definition.run();
@@ -2195,7 +2123,9 @@ class HotkeyController {
             const row = document.createElement("tr");
             const label = document.createElement("td");
             label.textContent = definition.label;
-            const controls = document.createElement("td");
+            const controlsCell = document.createElement("td");
+            const controls = document.createElement("div");
+            controls.className = "asp-hotkey-controls";
 
             const button = document.createElement("button");
             button.type = "button";
@@ -2215,7 +2145,8 @@ class HotkeyController {
             clear.append(icon);
 
             controls.append(button, clear);
-            row.append(label, controls);
+            controlsCell.append(controls);
+            row.append(label, controlsCell);
             tbody.append(row);
             this.editors.set(action, { button, clear });
         }
@@ -2246,68 +2177,123 @@ function normalizeWishlistSort(raw) {
     return { mode, ascending };
 }
 
+// Download the current settings and wishlist with a backup timestamp
 function exportAvatarStorePlusData() {
-    const json = JSON.stringify({
-        exportedAt: new Date().toISOString(),
-        hotKeys,
-        avatarTileWidth,
-        avatarTileGap,
-        avatarInfoLogging,
-        disableBulkBuy,
-        legacyAvatarStoreFilters,
-        hideFilteredAvatars,
-        wishlistSort,
-        wishlist,
-    }, null, 2);
-    const time = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `avatarStorePlus-backup-${time}.json`;
-    a.style.display = "none";
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    const exportedAt = new Date().toISOString();
+    const time = exportedAt.replace(/[:.]/g, "-").slice(0, 19);
+    downloadJson({ exportedAt, ...getSettingsData() }, `avatarStorePlus-backup-${time}.json`, 2);
 }
 
-function applyAvatarStorePlusImportData(data) {
-    if (data === null || typeof data !== "object" || Array.isArray(data)) {
-        return { ok: false, message: "File must be a single JSON object." };
+// Download JSON and release the temporary link and object URL
+function downloadJson(data, fileName, indent = 0) {
+    const json = JSON.stringify(data, null, indent);
+    const blob = new Blob([json], { type: "application/json" });
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    try {
+        link.href = url;
+        link.download = fileName;
+        link.hidden = true;
+        document.body.appendChild(link);
+        link.click();
     }
-    if (data.hotKeys !== undefined) {
-        hotkeyController.setBindings(data.hotKeys);
+    finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
     }
-    if (data.avatarTileWidth != null) {
-        avatarTileWidth = String(data.avatarTileWidth);
+}
+
+// Prepare and save the backup before exposing any changes in the store
+async function importAvatarStorePlusData() {
+    const file = this.files[0];
+    this.value = "";
+    if (!file) return;
+
+    this.disabled = true;
+    let settings;
+    let restoreHotkeys;
+    try {
+        const data = JSON.parse(await file.text());
+        settings = prepareAvatarStorePlusImport(data);
+        restoreHotkeys = Object.hasOwn(data, "hotKeys");
+        saveSettings(settings);
     }
-    if (data.avatarTileGap != null) {
-        avatarTileGap = String(data.avatarTileGap);
+    catch (error) {
+        Swal.fire({ title: "Import failed", text: error.message || "Could not import the file.", icon: "error" });
+        return;
     }
-    if (data.avatarInfoLogging != null) {
-        avatarInfoLogging = Boolean(data.avatarInfoLogging);
+    finally {
+        this.disabled = false;
     }
-    if (data.disableBulkBuy != null) {
-        disableBulkBuy = Boolean(data.disableBulkBuy);
+    applySettingsData(settings);
+    if (restoreHotkeys) hotkeyController.setBindings(settings.hotKeys);
+    refreshImportedSettings();
+    Swal.fire({ title: "Import complete", text: "Settings and wishlist were updated from the file.", icon: "success" });
+}
+
+// Normalize supplied fields while retaining current values for omitted settings
+function prepareAvatarStorePlusImport(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new Error("File must be a single JSON object.");
     }
-    if (data.legacyAvatarStoreFilters != null) {
-        legacyAvatarStoreFilters = Boolean(data.legacyAvatarStoreFilters);
+    if (data.wishlist != null && !Array.isArray(data.wishlist)) {
+        throw new Error("wishlist must be an array.");
     }
-    if (data.hideFilteredAvatars != null) {
-        hideFilteredAvatars = Boolean(data.hideFilteredAvatars);
+
+    const settings = getSettingsData();
+    for (const key of Object.keys(TILE_DIMENSION_PROPERTIES)) {
+        if (!Object.hasOwn(data, key)) continue;
+        const dimension = normalizeTileDimension(key, data[key]);
+        if (dimension === null) throw new Error(`${key} must be a valid CSS dimension or an empty string.`);
+        settings[key] = dimension;
     }
-    if (data.wishlist != null) {
-        if (!Array.isArray(data.wishlist)) {
-            return { ok: false, message: "wishlist must be an array." };
+    for (const key of ["avatarInfoLogging", "disableBulkBuy", "legacyAvatarStoreFilters", "hideFilteredAvatars"]) {
+        if (!Object.hasOwn(data, key)) continue;
+        if (typeof data[key] !== "boolean") throw new Error(`${key} must be true or false.`);
+        settings[key] = data[key];
+    }
+    if (data.wishlist != null) settings.wishlist = normalizeWishlistFromStorage(data.wishlist);
+    if (data.wishlistSort != null) settings.wishlistSort = normalizeWishlistSort(data.wishlistSort);
+    if (Object.hasOwn(data, "hotKeys")) {
+        settings.hotKeys = hotkeyController.normalizeImportedBindings(data.hotKeys);
+    }
+    return settings;
+}
+
+// Validate a tile dimension against each CSS property that uses it
+function normalizeTileDimension(key, value) {
+    if (typeof value !== "string") return null;
+    const dimension = value.trim();
+    if (!dimension || TILE_DIMENSION_PROPERTIES[key].every((property) => CSS.supports(property, dimension))) {
+        return dimension;
+    }
+    return null;
+}
+
+// Save a tile dimension only when the browser accepts it
+function bindTileDimension(selector, key, initialValue, update) {
+    const $input = $(selector);
+    $input.val(initialValue).on("input", function () {
+        this.setCustomValidity("");
+    }).on("change", function () {
+        const dimension = normalizeTileDimension(key, this.value);
+        if (dimension === null) {
+            this.setCustomValidity("Enter a valid CSS dimension, such as 200px, or leave the field empty.");
+            this.reportValidity();
+            return;
         }
-        wishlist = normalizeWishlistFromStorage(data.wishlist);
-    }
-    if (data.wishlistSort != null) {
-        wishlistSort = normalizeWishlistSort(data.wishlistSort);
-    }
-    saveSettings();
-    $("#aspAvatarTileWidth").val(avatarTileWidth);
-    $("#aspAvatarTileGap").val(avatarTileGap);
+
+        this.value = dimension;
+        update(dimension);
+        saveSettings();
+        applyStyles();
+    });
+}
+
+// Reflect imported preferences in the controls and current store views
+function refreshImportedSettings() {
+    $("#aspAvatarTileWidth").val(avatarTileWidth)[0].setCustomValidity("");
+    $("#aspAvatarTileGap").val(avatarTileGap)[0].setCustomValidity("");
     $("#aspAvatarInfoLogging").prop("checked", avatarInfoLogging);
     $("#aspDisableBulkBuy").prop("checked", disableBulkBuy);
     $("#aspLegacyFiltersToggle").prop("checked", legacyAvatarStoreFilters);
@@ -2318,7 +2304,6 @@ function applyAvatarStorePlusImportData(data) {
     renderWishlist();
     syncWishlistSortUi();
     applyStyles();
-    return { ok: true };
 }
 
 // Read a JSON object from localStorage, returning an empty object if invalid
@@ -2348,11 +2333,8 @@ function loadSettings() {
     };
     const savedSettings = readStorageObject("avatarStorePlus");
 
-    if (typeof savedSettings.avatarTileWidth === "string") {
-        settings.avatarTileWidth = savedSettings.avatarTileWidth;
-    }
-    if (typeof savedSettings.avatarTileGap === "string") {
-        settings.avatarTileGap = savedSettings.avatarTileGap;
+    for (const key of Object.keys(TILE_DIMENSION_PROPERTIES)) {
+        settings[key] = normalizeTileDimension(key, savedSettings[key]) ?? settings[key];
     }
     for (const key of [
         "avatarInfoLogging", "disableBulkBuy", "legacyAvatarStoreFilters",
@@ -2366,10 +2348,22 @@ function loadSettings() {
     return settings;
 }
 
-// Save settings
-function saveSettings() {
-    localStorage.setItem("avatarStorePlus", JSON.stringify({
-        hotKeys,
+// Apply the prepared preferences to the individual runtime globals
+function applySettingsData(settings) {
+    avatarTileWidth = settings.avatarTileWidth;
+    avatarTileGap = settings.avatarTileGap;
+    avatarInfoLogging = settings.avatarInfoLogging;
+    disableBulkBuy = settings.disableBulkBuy;
+    legacyAvatarStoreFilters = settings.legacyAvatarStoreFilters;
+    hideFilteredAvatars = settings.hideFilteredAvatars;
+    wishlist = settings.wishlist;
+    wishlistSort = settings.wishlistSort;
+}
+
+// Collect the same settings for local storage and backups
+function getSettingsData() {
+    return {
+        hotKeys: hotkeyController.bindings,
         avatarTileWidth,
         avatarTileGap,
         avatarInfoLogging,
@@ -2378,12 +2372,16 @@ function saveSettings() {
         hideFilteredAvatars,
         wishlistSort,
         wishlist,
-    }));
+    };
+}
+
+// Save the current settings or a prepared backup before applying it
+function saveSettings(settings = getSettingsData()) {
+    localStorage.setItem("avatarStorePlus", JSON.stringify(settings));
 }
 
 // Apply styles
 function applyStyles() {
-    const cs = getComputedStyle(document.documentElement);
     let css = /*css*/ `
         #swRightColumnBottomInner .tabContainer > button.tab {
             background: transparent;
@@ -2500,7 +2498,7 @@ function applyStyles() {
             opacity: 1;
         }
         .asp-stf-seg.active {
-            background: ${cs.getPropertyValue("--accentColor") || "#006ab7"};
+            background: var(--accentColor, #006ab7);
             color: #ffffff;
             font-weight: 700;
             padding: 2px 5px;
@@ -2670,14 +2668,14 @@ function applyStyles() {
             min-width: 60px;
             height: 14px;
             border-radius: 3px;
-            background: ${cs.getPropertyValue("--secondaryColor") || "#424242"};
+            background: var(--secondaryColor, #424242);
             overflow: hidden;
         }
         .asp-progress-bar {
             position: absolute;
             inset: 0 auto 0 0;
             width: 0%;
-            background: ${cs.getPropertyValue("--accentColor") || "#006ab7"};
+            background: var(--accentColor, #006ab7);
             transition: width .2s ease-out;
         }
         .asp-progress-text {
@@ -2777,6 +2775,11 @@ function applyStyles() {
             flex-shrink: 0;
             width: 100%;
         }
+        .asp-bulk-skin-list {
+            max-height: 12rem;
+            overflow-y: auto;
+            text-align: left;
+        }
         .asp-sw-warn {
             margin-top: 10px;
             font-size: 12px;
@@ -2800,6 +2803,9 @@ function applyStyles() {
             z-index: 6;
             margin: 0;
             padding: 2px 0 0 4px;
+            border: 0;
+            background: transparent;
+            color: inherit;
         }
         .swAvatarTile .asp-tile-wishlist-btn.wishlisted {
             color: #d9534f;
@@ -2911,8 +2917,16 @@ function applyStyles() {
             opacity: 0.5;
             cursor: default;
         }
+        #aspHotkeyTable th:first-child {
+            width: 1%;
+        }
+        #aspHotkeyTable .asp-hotkey-controls {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 20px;
+            align-items: center;
+            gap: 6px;
+        }
         #aspHotkeyTable button.hk-clear {
-            margin-left: 6px;
             padding: 0;
             border: 0;
             background: transparent;
@@ -2923,6 +2937,7 @@ function applyStyles() {
             opacity: 0.7;
         }
         #aspHotkeyTable button.hk-input {
+            overflow-wrap: anywhere;
             color: black;
             cursor: pointer;
             user-select: none;
