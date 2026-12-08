@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Avatar Store Plus
 // @namespace    https://github.com/kempanator
-// @version      0.12
+// @version      0.13
 // @description  More features for the avatar store
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -22,6 +22,7 @@ New Features:
 - Display skin ownership counts
 - Bulk buy multiple skins on the current page
 - Wishlist for individual skins (click a heart on a tile)
+- Resonance estimates, roll previews, and target navigation
 - Set a custom size for store avatar tiles
 - Randomize your current avatar and background
 - Unhide and fix filtering for event skins
@@ -150,6 +151,7 @@ function setup() {
     installStoreHooks();
     setupSearch();
     setupWishlist();
+    setupResonance();
     setupSettings();
     bindStoreOwnershipListeners();
 
@@ -170,6 +172,7 @@ function setup() {
                 <li>Display skin ownership counts</li>
                 <li>Bulk buy multiple skins on the current page</li>
                 <li>Wishlist for individual skins (click a heart on a tile)</li>
+                <li>Resonance estimates, roll previews, and target navigation</li>
                 <li>Set a custom size for store avatar tiles</li>
                 <li>Randomize your current avatar and background</li>
                 <li>Unhide and fix filtering for event skins</li>
@@ -984,9 +987,11 @@ function refreshWishlistTileButtons() {
         let $button = $tile.find(".asp-tile-wishlist-btn");
         const model = resolveStoreModelFromAvatarTile($tile);
         if (!$tile.hasClass("avatarTile") || $tile.hasClass("emoteLayout") || $tile.hasClass("previewTile") || !isAvatarSkinColorRow(model)) {
+            $tile.removeClass("asp-resonance-target-tile");
             $button.remove();
             return;
         }
+        $tile.toggleClass("asp-resonance-target-tile", isResonanceTarget(model.avatar.avatarId, model.colorId));
 
         if (!$button.length) {
             $button = $(/*html*/`
@@ -1023,21 +1028,20 @@ function wishlistBuyBlockReason(color) {
     return "";
 }
 
-/**
- * Disables each row’s buy control when the catalog `StoreColor` is unlocked; re-enables if not
- * Call after wishlist row DOM changes and when the store may have updated lock state
- */
-function syncWishlistBuyButtonsOwnedState() {
-    $("#aspWishlistList .asp-wishlist-row").each(function () {
+// Refresh wishlist buy buttons after AMQ changes skin ownership
+function syncWishlistBuyButtons() {
+    $wishlist.find(".asp-wishlist-row").each(function () {
         const $row = $(this);
         const avatarId = Number($row.data("avatar-id"));
         const colorId = Number($row.data("color-id"));
-        const color = findStoreColorInCatalog(avatarId, colorId);
-        const reason = wishlistBuyBlockReason(color);
-        const $buy = $row.find(".asp-wishlist-buy");
-        $buy.prop("disabled", Boolean(reason));
-        $buy.attr("title", reason || "Buy this skin");
+        updateWishlistBuyButton($row, findStoreColorInCatalog(avatarId, colorId));
     });
+}
+
+// Disable a row's buy button when the skin cannot be bought
+function updateWishlistBuyButton($row, color) {
+    const reason = wishlistBuyBlockReason(color);
+    $row.find(".asp-wishlist-buy").prop("disabled", Boolean(reason)).attr("title", reason || "Buy this skin");
 }
 
 // Array index in `wishlist` for a skin, or -1 if not saved
@@ -1127,10 +1131,7 @@ function wishlistRowHtmlFromIds(avatarId, colorId) {
     const c = findStoreColorInCatalog(avatarId, colorId);
     const { nameText, colorText } = c ? wishlistSkinStringsFromColor(c) : { nameText: "Skin not in catalog", colorText: "" };
     const k = `${avatarId}:${colorId}`; // unique key for the wishlist row
-    const reason = wishlistBuyBlockReason(c);
-    const buyTitle = reason || "Buy this skin";
-    const buyDisabled = reason ? " disabled" : "";
-    // Head is mounted post-insertion by attachWishlistRowHead() so animated skins can use AvatarHeadDisplayHandler
+    // Mount the head after insertion so animated skins can use AvatarHeadDisplayHandler
     return /*html*/`
         <div class="asp-wishlist-row" data-wishlist-key="${k}" data-avatar-id="${avatarId}" data-color-id="${colorId}">
             <div class="asp-wishlist-row-head"></div>
@@ -1141,7 +1142,7 @@ function wishlistRowHtmlFromIds(avatarId, colorId) {
                 </span>
             </div>
             <div class="asp-wishlist-row-actions" role="group">
-                <button type="button" class="btn btn-default asp-wishlist-action-btn asp-wishlist-buy"${buyDisabled} title="${buyTitle}">
+                <button type="button" class="btn btn-default asp-wishlist-action-btn asp-wishlist-buy">
                     <i class="fa fa-shopping-cart" aria-hidden="true"></i>
                 </button>
                 <button type="button" class="btn btn-default asp-wishlist-action-btn asp-wishlist-remove" title="Remove from wishlist">
@@ -1227,14 +1228,15 @@ function syncWishlistSortUi() {
 }
 
 /**
- * Fill a row's head mount: spine canvas for animated skins (when WebGL is available) or a static
+ * Initialize the actions and fill a row's head mount with a spine canvas or a static
  * head image otherwise. The static path mirrors the client's quiz/nexus pattern
  * (`animated ? animatedHeadColorName : name`) rather than calling `StoreColor.getAvatarHeadSrc`,
  * which unconditionally prefers `animatedHeadColorName` and therefore returns the default-color
  * head URL for any static color that has the field populated
  * Spines pause when the wishlist tab isn't currently selected (resumed by switchTab)
  */
-function attachWishlistRowHead($row, c) {
+function initializeWishlistRow($row, c) {
+    updateWishlistBuyButton($row, c);
     const $head = $row.find(".asp-wishlist-row-head");
     if (!c?.avatar) {
         $head.removeClass("clickAble").addClass("asp-wishlist-row-head--empty").attr("title", "Skin not in catalog").html('<i class="fa fa-user" aria-hidden="true"></i>');
@@ -1283,7 +1285,7 @@ function insertWishlistRowAtSortedPosition(avatarId, colorId) {
     const color = findStoreColorInCatalog(avatarId, colorId);
     if ($wishlist.find(".asp-wishlist-empty").length) {
         $wishlist.html(html);
-        attachWishlistRowHead(findWishlistRow(avatarId, colorId), color);
+        initializeWishlistRow(findWishlistRow(avatarId, colorId), color);
         return;
     }
     const sorted = wishlist.slice().sort(compareWishlistEntries);
@@ -1295,7 +1297,7 @@ function insertWishlistRowAtSortedPosition(avatarId, colorId) {
     } else {
         $newRow.insertBefore(findWishlistRow(next.avatarId, next.colorId));
     }
-    attachWishlistRowHead(findWishlistRow(avatarId, colorId), color);
+    initializeWishlistRow(findWishlistRow(avatarId, colorId), color);
 }
 
 // Rebuilds the full wishlist panel from `wishlist` (used on load, sort changes, import; remove uses incremental DOM)
@@ -1311,9 +1313,188 @@ function renderWishlist() {
     const sorted = wishlist.slice().sort(compareWishlistEntries);
     $wishlist.html(sorted.map((entry) => wishlistRowHtmlFromIds(entry.avatarId, entry.colorId)).join(""));
     for (const entry of sorted) {
-        attachWishlistRowHead(findWishlistRow(entry.avatarId, entry.colorId), findStoreColorInCatalog(entry.avatarId, entry.colorId));
+        initializeWishlistRow(findWishlistRow(entry.avatarId, entry.colorId), findStoreColorInCatalog(entry.avatarId, entry.colorId));
     }
     refreshWishlistTileButtons();
+}
+
+// Add estimates below AMQ's progress bar and keep the ticket roller in sync
+function setupResonance() {
+    const resonance = storeWindow.resonanceSystem;
+    const rollSelector = storeWindow.topBar.tickets.rollSelector;
+    const $panel = $(/*html*/`
+        <div id="aspResonanceEstimate">
+            <div class="asp-resonance-header">
+                <div>
+                    <div class="asp-resonance-status"></div>
+                    <div class="asp-resonance-color"></div>
+                </div>
+                <button type="button" id="aspViewResonanceTarget" hidden>View skin</button>
+            </div>
+            <div class="asp-resonance-plans" hidden>
+                <div class="asp-resonance-plan asp-resonance-regular">
+                    <span>Regular rolls</span>
+                    <strong class="asp-resonance-cost"></strong>
+                    <span class="asp-resonance-affordability"></span>
+                </div>
+                <div class="asp-resonance-plan asp-resonance-boosted" hidden>
+                    <span class="asp-resonance-token-use"></span>
+                    <strong class="asp-resonance-cost"></strong>
+                    <span class="asp-resonance-affordability"></span>
+                </div>
+            </div>
+        </div>
+    `).insertAfter("#swResonanceProgressBarContainer");
+
+    const targetPoints = document.querySelector("#swResonancePointTarget");
+    const refreshRollPreview = setupResonanceRollPreview(rollSelector);
+
+    $panel.find("#aspViewResonanceTarget").on("click", () => {
+        const { color } = readResonanceTarget(rollSelector.targetSelector);
+        if (color) openResonanceSkin(color);
+    });
+
+    let lastPanelState;
+    const refresh = () => {
+        const target = readResonanceTarget(rollSelector.targetSelector);
+        refreshRollPreview(target);
+        const goal = Number(targetPoints.textContent);
+        const panelState = [resonance.targetAvatarId, resonance.targetColorId, target.active, resonance.currentPoints,
+            goal, xpBar.currentTicketCount, xpBar.level, storeWindow.avatarTokens,
+            target.matchingPools.length > 0].join("|");
+        if (panelState === lastPanelState) return;
+        lastPanelState = panelState;
+        renderResonancePanel($panel, target, goal, rollSelector);
+        resonance.$mainInfoContainer.perfectScrollbar("update");
+    };
+
+    // The wallet updates after the roll animation. The roller updates its own selection and price
+    const observer = new MutationObserver(refresh);
+    const readouts = document.querySelectorAll(
+        "#swResonancePointCurrent, #swResonancePointTarget, #currencyTicketText, #sAvatarTokenText, #xpLevelContainer .levelText, " +
+        "#swTicketAvatarLockingPromoContainerTargetName, #swTicketExecutePrice"
+    );
+    for (const readout of readouts) {
+        observer.observe(readout, { childList: true, characterData: true, subtree: true });
+    }
+    observer.observe(rollSelector.targetSelector.$targetDisplay[0], { attributes: true, attributeFilter: ["class"] });
+    for (const event of ["set resonance target", "ticket roll result"]) {
+        bindGameListener(event, () => {
+            refresh();
+            refreshWishlistTileButtons();
+        }, { afterClient: true });
+    }
+    refresh();
+}
+
+// Resolve the active skin and the token pools that can award its bonus
+function readResonanceTarget(targetSelector) {
+    const resonance = storeWindow.resonanceSystem;
+    const color = resonance.gotTarget ? findStoreColorInCatalog(resonance.targetAvatarId, resonance.targetColorId) : null;
+    const active = Boolean(color?.active && color.avatar.active);
+    const matchingPools = active ? targetSelector.rollTargets.filter(pool => resonance.checkRollTargetIsTarget(pool.id)) : [];
+    return { color, active, matchingPools };
+}
+
+// Compare ticket costs for regular rolls and rolls using matching tokens
+function renderResonancePanel($panel, target, goal, rollSelector) {
+    const resonance = storeWindow.resonanceSystem;
+    const { color, active, matchingPools } = target;
+    $panel.find(".asp-resonance-color").text(capitalizeMajorWords(color?.name ?? ""));
+    $panel.find("#aspViewResonanceTarget").prop("hidden", !color);
+
+    const pointsLeft = goal - resonance.currentPoints;
+    const status = describeResonanceTarget(target, goal);
+    $panel.find(".asp-resonance-status").text(status);
+    const showPlans = active && goal > 0 && pointsLeft > 0;
+    $panel.find(".asp-resonance-plans").prop("hidden", !showPlans);
+    if (!showPlans) return;
+
+    const { ONE_ROLL_PRICE: ticketCost, ONE_ROLL_TOKEN_PRICE: tokenCost } = rollSelector;
+    renderResonancePlan($panel.find(".asp-resonance-regular"), pointsLeft * ticketCost);
+    const boostedRolls = Math.min(Math.floor(pointsLeft / 2), Math.floor(storeWindow.avatarTokens / tokenCost));
+    const showBoosted = matchingPools.length > 0 && boostedRolls > 0;
+    const $boosted = $panel.find(".asp-resonance-boosted").prop("hidden", !showBoosted);
+    if (showBoosted) {
+        const tokens = boostedRolls * tokenCost;
+        $boosted.find(".asp-resonance-token-use").text(`With ${tokens} avatar ${tokens === 1 ? "token" : "tokens"}`);
+        renderResonancePlan($boosted, (pointsLeft - boostedRolls) * ticketCost);
+    }
+}
+
+// Explain progress and why an estimate might be unavailable
+function describeResonanceTarget({ color, active }, goal) {
+    const resonance = storeWindow.resonanceSystem;
+    if (!resonance.gotTarget) {
+        return `${resonance.currentPoints} / ${resonance.MAX_POINTS_WITHOUT_TARGET} points banked. Set a target to earn beyond this limit.`;
+    }
+    if (!color) return "This skin is missing from the store catalog.";
+    if (!active) return "Out of rotation. Rolls earn no points for this target.";
+    if (!(goal > 0)) return "The point goal is unavailable.";
+    const pointsLeft = goal - resonance.currentPoints;
+    return pointsLeft > 0 ? `${pointsLeft} points to unlock` : "Resonance goal reached";
+}
+
+// Show the ticket cost and how many levels would cover any shortfall
+function renderResonancePlan($plan, tickets) {
+    $plan.find(".asp-resonance-cost").text(`${tickets} tickets`);
+    const $affordability = $plan.find(".asp-resonance-affordability");
+    const shortfall = tickets - xpBar.currentTicketCount;
+    if (shortfall <= 0) {
+        $affordability.text("Enough tickets on hand");
+        return;
+    }
+
+    let level = xpBar.level;
+    let earned = 0;
+    while (earned < shortfall) {
+        level++;
+        earned += level % 10 === 0 ? 6 : 1;
+    }
+    $affordability.text(`${shortfall} tickets short · est. level ${level} (+${level - xpBar.level})`);
+}
+
+// Show one gain estimate above the circle on the final roll screen
+function setupResonanceRollPreview(rollSelector) {
+    const $preview = $(/*html*/`<div id="aspRollResonance"></div>`).insertAfter("#swTicketRewardCenter");
+    return (target) => {
+        if (rollSelector.activePrice === undefined) return;
+        const amount = rollSelector.activePrice === rollSelector.ONE_ROLL_PRICE ? 1 : 10;
+        const points = estimateRollResonance(target, rollSelector.targetSelector.currentTarget, amount);
+        $preview.text(`+${points} resonance`);
+    };
+}
+
+// Predict gains from the selected pool, including the cap without a target
+function estimateRollResonance(target, selected, amount) {
+    const resonance = storeWindow.resonanceSystem;
+    if (!resonance.gotTarget) {
+        const room = Math.max(0, resonance.MAX_POINTS_WITHOUT_TARGET - resonance.currentPoints);
+        return Math.min(room, amount);
+    }
+    if (!target.active) return 0;
+    const matches = selected && target.matchingPools.some(pool => pool.id === selected.id);
+    return matches ? amount * 2 : amount;
+}
+
+// Match the native resonance target by outfit and exact color
+function isResonanceTarget(avatarId, colorId) {
+    const resonance = storeWindow.resonanceSystem;
+    return resonance.gotTarget && resonance.targetAvatarId === avatarId && resonance.targetColorId === colorId;
+}
+
+// Open the outfit and preview the exact color even when filters hide its tile
+function openResonanceSkin(color) {
+    const avatar = color.avatar;
+    if (storeWindow.inBackgroundMode) storeWindow.toggleBackgroundSelect();
+    switchTab("aspAvatar");
+    openOutfitInStore(avatar.parentCharacter, avatar);
+    storeWindow.handleAvatarSelected(color.fullDescription, color.backgroundDescription, color.frontDecorationId, color.backDecorationId);
+
+    const tile = color.$content[0];
+    requestAnimationFrame(() => {
+        if (tile.getClientRects().length) tile.scrollIntoView({ block: "nearest" });
+    });
 }
 
 // Cost-tier bucket for a color: 0 = Standard (note-priced), 1-4 = Common/Rare/Epic/Legendary, 5 = Unique
@@ -1771,9 +1952,9 @@ function applyAccessoryToAvatarDesc(avatarDesc, curA, randAvatar, randAccessory)
 
 /**
  * Applies random picks to the store preview per checkbox: avatar skin, background art, and outfit accessory toggle
- * (option on/off — same control as #swRightColumnAvatarToggleButton; see storeAvatarColumn toggle + optionActive).
- * Preserves front/back decoration tile selections by passing current decoration ids into handleAvatarSelected.
- * Skins use `StoreColor.inFilter` (modern ASP top filters or legacy store filters). Skin-bonus rules still apply when mixing BGs.
+ * (option on/off — same control as #swRightColumnAvatarToggleButton; see storeAvatarColumn toggle + optionActive)
+ * Preserves front/back decoration tile selections by passing current decoration ids into handleAvatarSelected
+ * Skins use `StoreColor.inFilter` (modern ASP top filters or legacy store filters). Skin-bonus rules still apply when mixing BGs
  */
 function randomizeSelectedParts() {
     const randAvatar = $("#aspRandPartAvatar").prop("checked");
@@ -1851,8 +2032,8 @@ function resolveStoreModelFromAvatarTile($tile) {
 
 // Refresh each store view after AMQ has updated the corresponding ownership data
 function bindStoreOwnershipListeners() {
-    bindGameListener("unlock avatar", syncWishlistBuyButtonsOwnedState, { afterClient: true });
-    bindGameListener("lock avatar", syncWishlistBuyButtonsOwnedState, { afterClient: true });
+    bindGameListener("unlock avatar", syncWishlistBuyButtons, { afterClient: true });
+    bindGameListener("lock avatar", syncWishlistBuyButtons, { afterClient: true });
     bindGameListener("emote unlocked", updateSearchPanel, { afterClient: true });
     bindGameListener("emote locked", updateSearchPanel, { afterClient: true });
     bindGameListener("background unlocked", updateSearchPanel, { afterClient: true });
@@ -2826,6 +3007,86 @@ function applyStyles() {
         .asp-wishlist-sort-dir {
             flex: 0 0 auto;
             padding: 6px 10px;
+        }
+        #aspResonanceEstimate {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding: 8px 4px;
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+        }
+        .asp-resonance-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .asp-resonance-color {
+            opacity: .8;
+        }
+        .asp-resonance-color:empty {
+            display: none;
+        }
+        #aspViewResonanceTarget {
+            flex: 0 0 auto;
+            padding: 2px 7px;
+            border: 1px solid currentColor;
+            background: transparent;
+            color: inherit;
+            cursor: pointer;
+        }
+        #aspViewResonanceTarget:hover {
+            opacity: .8;
+        }
+        #aspViewResonanceTarget[hidden] {
+            display: none;
+        }
+        .asp-resonance-status {
+            font-weight: 600;
+        }
+        .asp-resonance-plans {
+            display: grid;
+            gap: 5px;
+        }
+        .asp-resonance-plan {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: baseline;
+            gap: 1px 8px;
+            padding: 5px 8px;
+            background-color: var(--primaryColorContrast, #292929);
+        }
+        .asp-resonance-plans[hidden],
+        .asp-resonance-plan[hidden] {
+            display: none;
+        }
+        .asp-resonance-affordability {
+            grid-column: 1 / -1;
+            opacity: .85;
+        }
+        .asp-resonance-boosted .asp-resonance-cost {
+            color: var(--accentColorContrast, #70b7ff);
+        }
+        #aspRollResonance {
+            display: none;
+            position: absolute;
+            /* AMQ centers the circle and gives it a height of calc(70vh - 185px). */
+            bottom: calc(50% + (70vh - 185px) / 2 + 14px);
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 4px 10px;
+            border-radius: 4px;
+            background: var(--primaryColorTransparent, #1b1b1b);
+            font-size: 16px;
+            font-weight: bold;
+        }
+        #swTicketRewardCenter:has(#swTicketRollExecuteContainer:not(.hide) #swTicketRollExecuteHoverInner:not(.disabled)) + #aspRollResonance {
+            display: block;
+        }
+        #swContentAvatarContainer .asp-resonance-target-tile {
+            outline: 2px solid var(--accentColorContrast, #4497ea);
+            outline-offset: -2px;
         }
         .asp-wishlist-list {
             margin-top: 4px;
