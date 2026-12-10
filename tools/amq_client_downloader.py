@@ -1,12 +1,12 @@
 """
 Download AMQ client files
-Version 0.4
+Version 0.5
 
 Builds the file list from live source maps, then mirrors scripts, css, locales,
 and login.html into the amq-client repo.
 
 game.html and maintenance.html must be updated manually.
-Download directory is cleared on each run (README.md, game.html, and maintenance.html are kept).
+Download directory is cleared on each run (.gitignore, AGENTS.md, README.md, game.html, and maintenance.html are kept).
 """
 
 import json
@@ -27,8 +27,10 @@ SOURCE_MAP_PATHS = (
     "/bundles/loginPage.css.map",
 )
 
-# Web Worker entry points are not included in bundle source maps.
+# Generated CSS bundles and worker entry points are not listed as source map inputs.
 EXTRA_SOURCE_PATHS = (
+    "/bundles/gamePage.css",
+    "/bundles/loginPage.css",
     "/scripts/pages/gamePage/library/librarySearchIndexCalculator.js",
 )
 
@@ -45,7 +47,7 @@ LOCALE_CODES = (
     "vi",      # Vietnamese
 )
 
-CLEAR_PRESERVE_FILES_LOWER = {"readme.md", "game.html", "maintenance.html"}
+CLEAR_PRESERVE_FILES_LOWER = {".gitignore", "agents.md", "readme.md", "game.html", "maintenance.html"}
 USER_AGENT = "amq-client-downloader"
 
 
@@ -147,7 +149,7 @@ def clear_download_dir():
         return
 
     for entry in os.listdir(DOWNLOAD_DIR):
-        if entry in {".git", ".gitignore"}:
+        if entry == ".git":
             continue
         path = os.path.join(DOWNLOAD_DIR, entry)
         if os.path.isfile(path) and entry.lower() in CLEAR_PRESERVE_FILES_LOWER:
