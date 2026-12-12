@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Custom Song List Game
 // @namespace    https://github.com/kempanator
-// @version      0.117
+// @version      0.118
 // @description  Play a simulated AMQ solo or multiplayer quiz with a custom song list
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -73,7 +73,6 @@ let songOrderType = "random";
 let startPointRange = [0, 100];
 let difficultyRange = [0, 100];
 let fileHostOverride = 0;
-let animeListLower = new Set(); //store lowercase version for faster compare speed
 let autocompleteInput;
 let nextAutocompleteRequestAt = 0;
 let importRunning = false;
@@ -196,7 +195,7 @@ const CSL_WIRE_TYPES = "BUDPLKAJVZRFTEXHQYNS";
 const CSL_LOBBY_COMMAND = Object.freeze({
     AUTOCOMPLETE: {
         command: "§CSL?A",
-        reply: () => `Autocomplete: ${animeListLower.size ? "✅" : "⛔"}`
+        reply: () => `Autocomplete: ${autoCompleteController.list.length ? "✅" : "⛔"}`
     },
     VERSION: {
         command: "§CSL?V",
@@ -278,10 +277,9 @@ function initializeState() {
 
 // Build the editor and attach the custom quiz runtime once AMQ is ready
 function setup() {
-    window.addEventListener("amq:elodie-style-changed", applyStyles);
     cslController.install();
     createCslSettingsModal();
-    if (autoCompleteController.list.length) setCslAutocomplete(autoCompleteController.list);
+    if (autoCompleteController.list.length) refreshCslAutocomplete();
     bindWindowControls();
     initializeSettingsControls();
     setupHotkeys();
@@ -1153,9 +1151,27 @@ function rebuildCslAutocomplete(names) {
     autocompleteInput = new AmqAwesomeplete(document.querySelector("#cslgNewAnswerInput"), { list: names }, true);
 }
 
-// Apply the shared catalog to CSL's answer editor and readiness controls
-function setCslAutocomplete(names) {
-    animeListLower = new Set(names.map(name => name.toLowerCase()));
+
+// Rebuild the shared lookup when AMQ replaces its autocomplete list
+function getAnimeAutocompleteIndex() {
+    const source = autoCompleteController.list;
+    const cached = autoCompleteController.userscriptAnimeIndex;
+    if (cached?.source === source) return cached;
+
+    const lowerNames = source.map(name => name.toLowerCase());
+    const index = {
+        source,
+        lowerNames,
+        lowerNameSet: new Set(lowerNames)
+    };
+    autoCompleteController.userscriptAnimeIndex = index;
+    return index;
+}
+
+// Refresh the editor after AMQ changes its catalog
+function refreshCslAutocomplete() {
+    const names = autoCompleteController.list;
+    if (autocompleteInput?.options.list === names) return;
     rebuildCslAutocomplete(names);
     createAnswerTable();
 }
@@ -1520,8 +1536,8 @@ function createCslSettingsModal() {
                             </div>
                             <h4 class="cslgSectionHeading cslgBlock">Prompt all players</h4>
                             <div class="cslgActions">
-                                <button id="cslgPromptAllAutocompleteButton" class="btn btn-default" type="button">Autocomplete</button>
                                 <button id="cslgPromptAllVersionButton" class="btn btn-default" type="button">Version</button>
+                                <button id="cslgPromptAllAutocompleteButton" class="btn btn-default" type="button">Autocomplete</button>
                                 <button id="cslgPromptAllMessagesButton" class="btn btn-default" type="button">Messages</button>
                             </div>
                             <div class="cslgCheckGroup cslgBlock"><label class="cslgCheckbox"><input id="cslgShowCSLMessagesCheckbox" type="checkbox"> Show CSL messages</label></div>
@@ -1678,7 +1694,7 @@ function addHoverHelp($controls, options = {}) {
         trigger: "hover"
     }).each(function () {
         const $control = $(this);
-        // Use Bootstrap's hover exit to cancel any delayed show as well.
+        // Use Bootstrap's hover exit to cancel any delayed show as well
         const dismiss = () => $control.triggerHandler("mouseleave.popover");
         $control.on("mouseenter.amqHoverHelp", () => {
             $control.attr("data-amq-hover-help-active", "");
@@ -1903,7 +1919,7 @@ function setupHotkeys() {
     hotkeyController.start();
 }
 
-// Expose the script description through AMQ script information
+// Register script information for the installed userscripts menu
 function registerScriptInfo() {
     AMQ_addScriptData({
         name: "Custom Song List Game",
@@ -1938,7 +1954,7 @@ function validateStart() {
     if (!songList || !songList.length) {
         return messageDisplayer.displayMessage("Unable to start", "No songs");
     }
-    if (animeListLower.size === 0) {
+    if (autoCompleteController.list.length === 0) {
         return messageDisplayer.displayMessage("Unable to start", "Waiting for AMQ autocomplete");
     }
     const numSongs = Number($("#cslgSettingsSongs").val());
@@ -2120,8 +2136,8 @@ function openSettingsModal() {
     }
     $("#cslgSettingsModal").modal("show");
     const now = performance.now();
-    if (animeListLower.size === 0 && now >= nextAutocompleteRequestAt) {
-        // Avoid requesting the full catalog twice when the window is reopened quickly.
+    if (autoCompleteController.list.length === 0 && now >= nextAutocompleteRequestAt) {
+        // Avoid requesting the full catalog twice when the window is reopened quickly
         nextAutocompleteRequestAt = now + 5000;
         autoCompleteController.updateList();
     }
@@ -2481,7 +2497,8 @@ function createAnswerTable() {
         $("#cslgAnswerText").text("No list loaded");
         return;
     }
-    if (animeListLower.size === 0) {
+    const { lowerNameSet } = getAnimeAutocompleteIndex();
+    if (lowerNameSet.size === 0) {
         $("#cslgAnswerText").text("Waiting for AMQ autocomplete");
         return;
     }
@@ -2492,7 +2509,7 @@ function createAnswerTable() {
         answers.forEach(x => animeList.add(x));
     }
     for (const anime of animeList) {
-        if (!animeListLower.has(anime.toLowerCase())) {
+        if (!lowerNameSet.has(anime.toLowerCase())) {
             missingAnimeList.push(anime);
         }
     }
@@ -2997,7 +3014,6 @@ function saveSettings() {
 
 // Apply styles
 function applyStyles() {
-    const tableHighlightColor = getComputedStyle(document.documentElement).getPropertyValue("--accentColorContrast") || "#4497ea";
     let css = /*css*/ `
         #cslgSettingsModal .tabContainer > button.tab {
             background: transparent;
@@ -3259,7 +3275,7 @@ function applyStyles() {
             padding: 0 4px;
         }
         #cslgSongListTable tr.selected td:not(.action) {
-            color: ${tableHighlightColor};
+            color: var(--accentColorContrast, #4497ea);
         }
         #cslgMergedSongListTable {
             width: 100%;
@@ -3290,7 +3306,7 @@ function applyStyles() {
             padding: 0 4px;
         }
         #cslgMergedSongListTable tr.selected td:not(.action) {
-            color: ${tableHighlightColor};
+            color: var(--accentColorContrast, #4497ea);
         }
         #cslgAnswerTable {
             width: 100%;
@@ -3442,15 +3458,22 @@ class HotkeyController {
         this.editors.clear();
     }
 
-    setBindings(value) {
+    // Prepare bindings for a backup restore without changing live settings
+    normalizeImportedBindings(value) {
         const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-        this.stopRecording();
-
-        for (const [action] of this.entries) {
-            this.bindings[action] = Object.hasOwn(imported, action)
+        const bindings = {};
+        for (const [action, fallback] of Object.entries(this.defaults)) {
+            bindings[action] = Object.hasOwn(imported, action)
                 ? HotkeyController.normalizeBinding(imported[action])
-                : { ...this.defaults[action] };
+                : { ...fallback };
         }
+        return bindings;
+    }
+
+    setBindings(value) {
+        const bindings = this.normalizeImportedBindings(value);
+        this.stopRecording();
+        Object.assign(this.bindings, bindings);
         this.refreshEditors();
     }
 
@@ -4723,14 +4746,8 @@ class CslController {
 
     // Maintain answer-editor suggestions alongside AMQ's autocomplete updates
     bindAutocompleteListeners() {
-        bindGameListener("get all song names", data => setCslAutocomplete(data.names));
-        bindGameListener("update all song names", data => {
-            if (!(data.deleted.length || data.new.length)) return;
-            const deleted = new Set(data.deleted);
-            const names = autocompleteInput?.options.list ?? autoCompleteController.list;
-            const remainingNames = names.filter(name => !deleted.has(name));
-            setCslAutocomplete([...new Set([...remainingNames, ...data.new])]);
-        });
+        bindGameListener("get all song names", refreshCslAutocomplete, { afterClient: true });
+        bindGameListener("update all song names", refreshCslAutocomplete, { afterClient: true });
     }
 
     // Redirect native controls only while a custom quiz owns the presentation
