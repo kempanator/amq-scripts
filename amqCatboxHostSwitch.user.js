@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AMQ Catbox Host Switch
 // @namespace    https://github.com/kempanator
-// @version      0.21
-// @description  Switch your catbox host
+// @version      0.22
+// @description  Pin a Catbox host in AMQ's Video Host Connections panel
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
 // @grant        none
@@ -12,107 +12,159 @@
 // ==/UserScript==
 
 /*
-Settings are located in: bottom right gear icon > settings > video hosts > catbox link
-
 Features:
- - Modify all incoming catbox song links
+ - Hover over the video host indicator in the bottom bar
+ - Click a pin to use that host for playback
+ - Selection is saved to local storage
 */
 
 "use strict";
 if (typeof Listener === "undefined") return;
-const loadInterval = setInterval(() => {
-    if (document.querySelector("#loadingScreen.hidden")) {
-        clearInterval(loadInterval);
+
+const hostNames = ["", "EU", "NA1", "NA2"];
+let pinnedHost;
+
+// Initialize once AMQ finishes loading
+function startScript() {
+    const loadingScreen = document.querySelector("#loadingScreen");
+    if (loadingScreen.classList.contains("hidden")) {
         setup();
+        return;
     }
-}, 500);
+    const observer = new MutationObserver(() => {
+        if (!loadingScreen.classList.contains("hidden")) return;
+        observer.disconnect();
+        setup();
+    });
+    observer.observe(loadingScreen, { attributes: true, attributeFilter: ["class"] });
+}
 
-const saveData = validateLocalStorage("catboxHostSwitch");
-const hostDict = { 1: "eudist.animemusicquiz.com", 2: "nawdist.animemusicquiz.com", 3: "naedist.animemusicquiz.com" };
-let catboxHost = parseInt(saveData.catboxHost);
-if (!hostDict.hasOwnProperty(catboxHost)) catboxHost = 0;
-
-// setup
+// Setup
 function setup() {
-    $("#settingsVideoHostsContainer .col-xs-6").first()
-        .append("<h4>Catbox Link</h4>")
-        .append($(`<select id="chsSelect" class="form-control" style="width: 180px; padding: 6px 6px; margin: auto;"></select>`)
-            .append(`<option value="0">default link</option>`)
-            .append(`<option value="1">eudist.animemusicquiz.com</option>`)
-            .append(`<option value="2">nawdist.animemusicquiz.com</option>`)
-            .append(`<option value="3">naedist.animemusicquiz.com</option>`)
-            .val(catboxHost)
-            .on("change", function () {
-                catboxHost = parseInt(this.value);
-                saveSettings();
-            })
-        );
+    pinnedHost = loadHost();
+    installHostOverride();
+    addHostControls();
+    updateControls();
+    if (pinnedHost) videoResolver.updateActiveHost();
 
-    QuizVideoController.prototype.nextVideoInfo = function (songInfo, playLength, startPoint, firstVideo, startTime, playbackSpeed, fullSongRange, forceBuffering, forcedSamplePoint) {
-        if (catboxHost && songInfo.videoMap?.catbox) {
-            for (const key of Object.keys(songInfo.videoMap.catbox)) {
-                const url = songInfo.videoMap.catbox[key];
-                if (url) {
-                    if (/^https:\/\/\w+\.animemusicquiz\.com\/\w+\.\w{3,4}$/i.test(url)) {
-                        songInfo.videoMap.catbox[key] = url.replace(/^https:\/\/\w+\.animemusicquiz\.com/, `https://${hostDict[catboxHost]}`);
-                    }
-                    else if (/^\w+\.\w{3,4}$/i.test(url)) { //normal quiz
-                        songInfo.videoMap.catbox[key] = `https://${hostDict[catboxHost]}/${url}`;
-                    }
-                    else if (/^\w+:\w+$/i.test(url)) { //encrypted lobby (ranked, event, tournament)
-                        songInfo.videoMap.catbox[key] = `https://${hostDict[catboxHost]}/internals/dist.php?enc=${url}`;
-                    }
-                }
-            }
-        }
-        this._nextVideoInfo = {
-            songInfo: songInfo,
-            playLength: playLength,
-            startPoint: startPoint,
-            playbackSpeed: playbackSpeed,
-            firstVideo: firstVideo,
-            startTime: startTime,
-            fullSongRange: fullSongRange,
-            forcedSamplePoint: forcedSamplePoint,
-        };
-        if (forceBuffering) {
-            this.loadNextVideo();
-        }
-        else if (firstVideo) {
-            this.readyToBufferNextVideo = false;
-        }
-        else if (this.readyToBufferNextVideo) {
-            this.loadNextVideo();
-        }
-    };
-
+    applyStyles();
     AMQ_addScriptData({
         name: "Catbox Host Switch",
         author: "kempanator",
         version: GM_info.script.version,
         link: "https://github.com/kempanator/amq-scripts/raw/main/amqCatboxHostSwitch.user.js",
-        description: `
-            <p>Modify all incoming catbox song links</p>
-            <p>Settings are located in: bottom right gear icon > settings > video hosts > catbox link</p>
-        `
+        description: "<p>Pin a Catbox host in AMQ's Video Host Connections panel</p>"
     });
 }
 
-// validate json data in local storage
-function validateLocalStorage(item) {
+// Use automatic selection when the saved host is missing or invalid
+function loadHost() {
     try {
-        const json = JSON.parse(localStorage.getItem(item));
-        if (!json || typeof json !== "object") return {};
-        return json;
+        const host = JSON.parse(localStorage.getItem("catboxHostSwitch"))?.catboxHost;
+        return Number.isInteger(host) && videoResolver.hostOrder.includes(hostNames[host]) ? hostNames[host] : "";
     }
     catch {
-        return {};
+        return "";
     }
 }
 
-// save settings
-function saveSettings() {
-    localStorage.setItem("catboxHostSwitch", JSON.stringify({
-        catboxHost
-    }));
+// Keep AMQ's normal host updates, including the footer indicator and connection tests
+function installHostOverride() {
+    const checkHostPassedCheck = videoResolver.checkHostPassedCheck;
+    videoResolver.checkHostPassedCheck = function (host) {
+        return pinnedHost ? host === pinnedHost : checkHostPassedCheck.call(this, host);
+    };
+
+    // Fully qualified quiz URLs bypass AMQ's selected endpoint
+    const getNextVideoId = MoeVideoPlayer.prototype.getNextVideoId;
+    MoeVideoPlayer.prototype.getNextVideoId = function () {
+        const url = getNextVideoId.apply(this, arguments);
+        if (!pinnedHost || this.host !== "catbox") return url;
+        return url.replace(/^https:\/\/[\w-]+\.animemusicquiz\.com\//i, videoResolver.targetEndpoint);
+    };
 }
+
+// Place pins beside the native rows so their click and hover handlers stay separate
+function addHostControls() {
+    for (const host of videoResolver.hostOrder) {
+        const row = videoConnectionStatus.hostStatusRows[host];
+        $(`<button type="button" class="chsPin"><i class="fa fa-thumb-tack" aria-hidden="true"></i></button>`)
+            .val(host)
+            .on("click", () => selectHost(host === pinnedHost ? "" : host))
+            .insertAfter(row.$body);
+    }
+    $(`<button type="button" id="chsAutomatic"><i class="fa fa-fw" aria-hidden="true"></i> Automatic</button>`)
+        .on("click", () => selectHost(""))
+        .appendTo("#loadBalanceStatusMainContainer");
+}
+
+// Change the active host immediately and remember the choice for next time
+function selectHost(host) {
+    pinnedHost = host;
+    videoResolver.updateActiveHost();
+    updateControls();
+    localStorage.setItem("catboxHostSwitch", JSON.stringify({ catboxHost: hostNames.indexOf(host) }));
+}
+
+// Highlight the current mode and explain how to release an active pin
+function updateControls() {
+    $(".chsPin").each(function () {
+        const selected = this.value === pinnedHost;
+        this.classList.toggle("chsSelected", selected);
+        this.title = (selected ? "Unpin " : "Pin ") + this.value;
+    });
+    $("#chsAutomatic").toggleClass("chsSelected", !pinnedHost)
+        .find("i").toggleClass("fa-check-square-o", !pinnedHost).toggleClass("fa-square-o", !!pinnedHost);
+}
+
+// Apply the host panel styles without adding duplicate style elements
+function applyStyles() {
+    const css = /*css*/ `
+        #loadBalanceStatusMainContainer {
+            height: auto;
+            min-width: 180px;
+            padding: 6px 8px;
+            /* Center above the skewed 45px footer icon */
+            left: calc(50% - 16px);
+            top: auto;
+            bottom: 100%;
+            transform-origin: bottom center;
+            transform: translateX(-50%) skewX(35.5deg);
+        }
+        #loadBalanceStatusMainRowContainer {
+            display: grid;
+            grid-template-columns: 1fr 28px;
+            row-gap: 4px;
+            margin: 6px 0;
+        }
+        .chsPin, #chsAutomatic {
+            background: transparent;
+            border: 0;
+            color: inherit;
+            opacity: .65;
+        }
+        .chsPin {
+            font-size: 16px;
+        }
+        #chsAutomatic {
+            width: 100%;
+            border-top: 1px solid rgba(255,255,255,.2);
+            padding-top: 5px;
+        }
+        .chsPin:hover, #chsAutomatic:hover, .chsPin.chsSelected, #chsAutomatic.chsSelected {
+            opacity: 1;
+        }
+        .chsPin.chsSelected, #chsAutomatic.chsSelected {
+            color: var(--accentColorContrast, #4497ea);
+        }
+    `;
+    let style = document.getElementById("catboxHostSwitchStyle");
+    if (!style) {
+        style = document.createElement("style");
+        style.id = "catboxHostSwitchStyle";
+        document.head.appendChild(style);
+    }
+    style.textContent = css.trim();
+}
+
+startScript();
