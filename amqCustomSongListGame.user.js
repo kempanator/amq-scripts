@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Custom Song List Game
 // @namespace    https://github.com/kempanator
-// @version      0.118
+// @version      0.119
 // @description  Play a simulated AMQ solo or multiplayer quiz with a custom song list
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -64,23 +64,19 @@ let CSLButtonCSS;
 let showCSLMessages;
 let replacedAnswers;
 let malClientId;
-let songListTableView = 0; //0: song + artist, 1: anime + song type + vintage, 2: video/audio links
-const songListTableSort = { column: null, ascending: true };
-let songList = [];
-let mergedSongList = [];
-let importedSongList = [];
+let editor;
 let songOrderType = "random";
 let startPointRange = [0, 100];
 let difficultyRange = [0, 100];
 let fileHostOverride = 0;
+let cslMediaPopoverButton;
 let autocompleteInput;
 let nextAutocompleteRequestAt = 0;
-let importRunning = false;
-let songListView = [];
-let searchController;
-let searchRequest = 0;
 let cslController;
 let hotkeyController;
+
+// Keep derived answers out of imported records and merged JSON
+const cslSharedTitles = new WeakMap();
 
 const hotkeyActions = {
     cslgWindow: {
@@ -132,12 +128,6 @@ const hotkeyActions = {
         run: () => {
             downloadMergedSongList();
         }
-    },
-    tableMode: {
-        label: "Change Table Mode",
-        run: () => {
-            cycleSongListTableView();
-        }
     }
 };
 
@@ -146,6 +136,9 @@ const CSL = Object.freeze({
     prefix: "§CSL",
     frameLength: 150,
     maxFragments: 128,
+    // Include JSON escaping overhead for 64 answers of up to 512 UTF-8 bytes each
+    maxResultFragments: 1024,
+    maxResultBytes: 262144,
     maxSession: 2 ** 20 - 1,
     maxMessageId: 2 ** 20 - 1,
     maxRound: 2 ** 14 - 1,
@@ -161,35 +154,9 @@ const CSL = Object.freeze({
     collectTime: 6000,
     revealTime: 25000,
     fastRevealTime: 6000,
-    announcementDelay: 500
+    announcementDelay: 500,
+    syncDelay: 4200
 });
-
-// Give chat message codes readable names
-const CSL_MESSAGE = Object.freeze({
-    BEGIN: "B",
-    PREPARE: "U",
-    READY: "D",
-    PLAY: "P",
-    LOCK: "L",
-    COLLECT: "K",
-    COMMIT: "A",
-    COMMIT_RECEIPT: "J",
-    REVEAL: "V",
-    REVEAL_RECEIPT: "Z",
-    RESULT: "R",
-    FINAL: "F",
-    PAUSE: "T",
-    CONNECTION: "E",
-    STOP: "X",
-    ANNOUNCE: "H",
-    SYNC: "Q",
-    SNAPSHOT: "Y",
-    REPAIR: "N",
-    SKIP: "S"
-});
-
-// Keep this order fixed because its indexes identify message types on the wire
-const CSL_WIRE_TYPES = "BUDPLKAJVZRFTEXHQYNS";
 
 // Manual lobby prompts and their replies
 const CSL_LOBBY_COMMAND = Object.freeze({
@@ -220,28 +187,33 @@ const CSL_SONG_FIELDS = [
     "annId", "malId", "kitsuId", "aniListId", "animeTags", "animeGenre",
     "rebroadcast", "dub", "annSongId", "audio", "video480", "video720"
 ];
-const CSL_MESSAGE_FIELDS = {
-    [CSL_MESSAGE.BEGIN]: ["config", "roster"],
-    [CSL_MESSAGE.PREPARE]: CSL_MEDIA_FIELDS,
-    [CSL_MESSAGE.READY]: ["ok"],
-    [CSL_MESSAGE.PLAY]: ["q"],
-    [CSL_MESSAGE.LOCK]: ["q"],
-    [CSL_MESSAGE.COLLECT]: ["q", "commits"],
-    [CSL_MESSAGE.COMMIT]: ["revision", "hash"],
-    [CSL_MESSAGE.COMMIT_RECEIPT]: ["to", "revision"],
-    [CSL_MESSAGE.REVEAL]: ["revision", "answer", "secret"],
-    [CSL_MESSAGE.REVEAL_RECEIPT]: ["to", "revision"],
-    [CSL_MESSAGE.RESULT]: ["q", "players", "song", "finished"],
-    [CSL_MESSAGE.FINAL]: ["q", "ranks"],
-    [CSL_MESSAGE.PAUSE]: ["q", "paused"],
-    [CSL_MESSAGE.CONNECTION]: ["q", "name", "connected"],
-    [CSL_MESSAGE.STOP]: ["q"],
-    [CSL_MESSAGE.ANNOUNCE]: ["q", "phase"],
-    [CSL_MESSAGE.SYNC]: ["nonce"],
-    [CSL_MESSAGE.SNAPSHOT]: ["to", "nonce", "config", "players", "q", "phase", "media", "result", "commits", "paused", "ranks"],
-    [CSL_MESSAGE.REPAIR]: ["to", "id", "missing"],
-    [CSL_MESSAGE.SKIP]: ["phase"]
+
+// Definition order determines the wire type. Only scores and snapshots carry all player answers.
+const CSL_MESSAGES = {
+    BEGIN: { code: "B", fields: ["config", "roster"], host: true },
+    PREPARE: { code: "U", fields: CSL_MEDIA_FIELDS, host: true },
+    READY: { code: "D", fields: ["ok"] },
+    PLAY: { code: "P", fields: ["q"], host: true, sequenced: true, phases: ["starting", "buffering", "revealing", "waiting"] },
+    LOCK: { code: "L", fields: ["q"], host: true, sequenced: true, phases: ["guessing", "waiting"] },
+    COLLECT: { code: "K", fields: ["q", "commits"], host: true, sequenced: true, phases: ["locking", "waiting"] },
+    COMMIT: { code: "A", fields: ["revision", "hash"] },
+    COMMIT_RECEIPT: { code: "J", fields: ["to", "revision"], host: true },
+    REVEAL: { code: "V", fields: ["revision", "answer", "secret"] },
+    REVEAL_RECEIPT: { code: "Z", fields: ["to", "revision"], host: true },
+    RESULT: { code: "R", fields: ["q", "players", "song", "finished"], host: true, sequenced: true, phases: ["collecting", "waiting"], large: true },
+    FINAL: { code: "F", fields: ["q", "ranks"], host: true, sequenced: true, phases: ["revealing", "waiting"] },
+    PAUSE: { code: "T", fields: ["q", "paused"], host: true, sequenced: true },
+    CONNECTION: { code: "E", fields: ["q", "name", "connected"], host: true, sequenced: true },
+    STOP: { code: "X", fields: ["q"], host: true, sequenced: true },
+    ANNOUNCE: { code: "H", fields: ["q", "phase"], host: true },
+    SYNC: { code: "Q", fields: ["nonce"] },
+    SNAPSHOT: { code: "Y", fields: ["to", "nonce", "config", "players", "q", "phase", "media", "result", "commits", "paused", "ranks"], host: true, large: true },
+    REPAIR: { code: "N", fields: ["to", "id", "missing"] },
+    SKIP: { code: "S", fields: ["phase", "enabled", "revision"] }
 };
+const CSL_WIRE_TYPES = Object.values(CSL_MESSAGES).map(message => message.code).join("");
+const CSL_MESSAGE = Object.freeze(Object.fromEntries(Object.entries(CSL_MESSAGES).map(([name, message]) => [name, message.code])));
+const CSL_PROTOCOL = Object.fromEntries(Object.values(CSL_MESSAGES).map(message => [message.code, message]));
 const chatCodec = createChatCodec();
 
 // Initialize once AMQ finishes loading
@@ -262,6 +234,7 @@ function startScript() {
 
 // Restore preferences and create runtime state before startup
 function initializeState() {
+    editor = new CslSongListEditor();
     const settings = loadSettings();
     showCSLMessages = settings.showCSLMessages;
     malClientId = settings.malClientId;
@@ -314,14 +287,14 @@ function cslPack(type, value) {
     if (packed.media) packed.media = packed.media.map(([round, media]) => [round, cslPackRecord(CSL_MEDIA_FIELDS, media)]);
     if (packed.result) packed.result = [cslPackRecord(CSL_SONG_FIELDS, packed.result.song), packed.result.finished];
     if (type === CSL_MESSAGE.READY) return packed.ok ? 1 : 0;
-    const fields = CSL_MESSAGE_FIELDS[type];
+    const fields = CSL_PROTOCOL[type]?.fields;
     if (fields.length === 1) return packed[fields[0]];
     return cslPackRecord(fields, packed);
 }
 
 // Expand wire records before discovery, validation, scoring, or AMQ presentation
 function cslUnpack(type, value) {
-    const fields = CSL_MESSAGE_FIELDS[type];
+    const fields = CSL_PROTOCOL[type]?.fields;
     if (!fields) return null;
     if (type === CSL_MESSAGE.READY) return value === 0 || value === 1 ? { ok: value === 1 } : null;
     const unpacked = fields.length === 1 ? { [fields[0]]: value } : cslUnpackRecord(fields, value);
@@ -521,15 +494,15 @@ function createChatCodec() {
 }
 
 // Encode Unicode JSON within the existing decoded-byte limit
-function cslEncode(value) {
+function cslEncode(value, maxBytes = CSL.maxBytes) {
     const bytes = new TextEncoder().encode(JSON.stringify(value));
-    if (bytes.length > CSL.maxBytes) throw new Error("CSL message is too large");
+    if (bytes.length > maxBytes) throw new Error("CSL message is too large");
     return chatCodec.encode(bytes);
 }
 
 // Decode and bound an assembled JSON message before interpreting its contents
-function cslDecode(text) {
-    const bytes = chatCodec.decode(text, CSL.maxBytes);
+function cslDecode(text, maxBytes = CSL.maxBytes) {
+    const bytes = chatCodec.decode(text, maxBytes);
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
@@ -547,7 +520,7 @@ function cslFrameHeader(session, id, round, type, fragmented) {
     return CSL.prefix + chatCodec.encodeInteger(sessionWord, 2) + chatCodec.encodeInteger(messageWord, 2);
 }
 
-// Parse 8-character single-frame or 9-character fragmented headers before assembly
+// Reserve a second fragment digit only for messages carrying the full scoreboard
 function cslParseFrame(text) {
     if (typeof text !== "string" || text.length > CSL.frameLength || !text.startsWith(CSL.prefix)) return null;
     if (text.length <= 8) return null;
@@ -560,13 +533,15 @@ function cslParseFrame(text) {
     const type = CSL_WIRE_TYPES[Math.floor(messageWord / 2) % 32];
     const fragmented = Boolean(messageWord % 2);
     if (id < 1 || !type) return null;
-    const headerLength = fragmented ? 9 : 8;
+    const large = CSL_PROTOCOL[type].large;
+    const limit = large ? CSL.maxResultFragments : CSL.maxFragments;
+    const headerLength = fragmented ? (large ? 10 : 9) : 8;
     if (text.length <= headerLength) return null;
-    const fragmentInfo = fragmented ? chatCodec.decodeInteger(text.slice(8, 9)) : 0;
+    const fragmentInfo = fragmented ? chatCodec.decodeInteger(text.slice(8, headerLength)) : 0;
     if (fragmentInfo === null) return null;
-    const index = fragmented ? fragmentInfo % 128 : 0;
-    const count = fragmented ? Math.floor(fragmentInfo / 128) + 1 : 1;
-    if (count < (fragmented ? 2 : 1) || count > CSL.maxFragments || index >= count) return null;
+    const index = fragmentInfo % limit;
+    const count = Math.floor(fragmentInfo / limit) + 1;
+    if (count < (fragmented ? 2 : 1) || count > limit || index >= count) return null;
     const fragment = text.slice(headerLength);
     for (const character of fragment) if (!chatCodec.isCharacter(character)) return null;
     return { session, id, round, type, index, count, fragment };
@@ -848,8 +823,7 @@ function mergeCslAnimeAnswers(songs) {
         }
     });
     songs.forEach((song, index) => {
-        const titles = [...groupAnswers.get(findGroup(index))];
-        song.altAnimeNamesAnswers = titles.filter(title => !song.altAnimeNames.includes(title));
+        cslSharedTitles.set(song, groupAnswers.get(findGroup(index)));
     });
     return songs;
 }
@@ -866,14 +840,15 @@ function mergeCslSongs(first, second) {
         ]);
         const existing = songsByAppearance.get(key);
         if (!existing) {
-            songsByAppearance.set(key, cslClone(song));
+            // Only the top-level fields are replaced while merging duplicate appearances
+            songsByAppearance.set(key, { ...song });
             continue;
         }
         existing.amqSongId ??= song.amqSongId;
         existing.altAnimeNames = [...new Set([...existing.altAnimeNames, ...song.altAnimeNames])];
         existing.altAnimeNamesAnswers = [...new Set([...existing.altAnimeNamesAnswers, ...song.altAnimeNamesAnswers])];
     }
-    return mergeCslAnimeAnswers([...songsByAppearance.values()]);
+    return [...songsByAppearance.values()];
 }
 
 // Detect creator records that AMQ can resolve into hover information
@@ -1108,8 +1083,9 @@ function installCslTextRendering() {
     const buildArtist = ArtistHover.prototype.build;
     // Escape the hover heading without changing the raw name used for artist searches
     ArtistHover.prototype.build = function (artist, delay, searchCallback) {
-        const search = searchCallback ? () => searchCallback(artist.name) : searchCallback;
-        return buildArtist.call(this, { ...artist, name: escapeHtml(cslText(artist.name)) }, delay, search);
+        const name = escapeHtml(cslText(artist.name));
+        const search = searchCallback ? query => searchCallback(query === name ? artist.name : query) : searchCallback;
+        return buildArtist.call(this, { ...artist, name }, delay, search);
     };
     const buildArtistMap = ArtistHoverMapSetup.prototype.build;
     // Escape the loading heading before native artist information has arrived
@@ -1151,7 +1127,6 @@ function rebuildCslAutocomplete(names) {
     autocompleteInput = new AmqAwesomeplete(document.querySelector("#cslgNewAnswerInput"), { list: names }, true);
 }
 
-
 // Rebuild the shared lookup when AMQ replaces its autocomplete list
 function getAnimeAutocompleteIndex() {
     const source = autoCompleteController.list;
@@ -1173,7 +1148,7 @@ function refreshCslAutocomplete() {
     const names = autoCompleteController.list;
     if (autocompleteInput?.options.list === names) return;
     rebuildCslAutocomplete(names);
-    createAnswerTable();
+    editor.refresh("cslgAnswer");
 }
 
 // Build the editor markup before binding its controls
@@ -1197,7 +1172,7 @@ function createCslSettingsModal() {
                                 <span>Settings</span>
                             </button>
                             <button type="button" id="cslgMergeTab" class="tab clickAble" data-tab="cslgMerge">
-                                <span>Merge</span>
+                                <span>Merge <small id="cslgMergeBadge"></small></span>
                             </button>
                             <button type="button" id="cslgAnswerTab" class="tab clickAble" data-tab="cslgAnswer">
                                 <span>Answers</span>
@@ -1219,234 +1194,208 @@ function createCslSettingsModal() {
                                 <label class="cslgField cslgModeField">
                                     <span class="sr-only">Mode</span>
                                     <select id="cslgSongListModeSelect" class="form-control">
-                                        <option>Anisongdb</option>
+                                        <option value="Anisongdb">AnisongDB</option>
                                         <option>Load File</option>
                                         <option>Previous Game</option>
                                         <option>Filter List</option>
                                     </select>
                                 </label>
-                                <div class="cslgActions" role="group">
-                                    <button id="cslgMergeAllButton" class="btn btn-default" type="button"><i class="fa fa-plus" aria-hidden="true"></i><span class="sr-only">Add all to merged</span></button>
-                                    <button id="cslgClearSongListButton" class="btn btn-default" type="button"><i class="fa fa-trash" aria-hidden="true"></i><span class="sr-only">Clear song list</span></button>
-                                    <button id="cslgTransferSongListButton" class="btn btn-default" type="button"><i class="fa fa-exchange" aria-hidden="true"></i><span class="sr-only">Transfer merged songs</span></button>
-                                    <button id="cslgTableModeButton" class="btn btn-default" type="button"><i class="fa fa-table" aria-hidden="true"></i><span class="sr-only">Change table view</span></button>
-                                </div>
-                                <div class="cslgCounts">
-                                    <span id="cslgSongListCount">Songs: 0</span>
-                                    <span id="cslgMergedSongListCount">Merged: 0</span>
-                                </div>
-                            </div>
-                            <div id="cslgAnisongdbSearchRow">
-                                <div class="cslgToolbar">
-                                    <div class="cslgField cslgSearchModeField">
+                                <div id="cslgSourceControls">
+                                    <div id="cslgAnisongdbSearchRow" class="cslgToolbar">
                                         <select id="cslgAnisongdbModeSelect" class="form-control"></select>
+                                        <input id="cslgAnisongdbQueryInput" placeholder="Search AnisongDB" class="form-control" type="text">
+                                        <button id="cslgAnisongdbSearchButton" class="btn btn-default" type="button"><i class="fa fa-search" aria-hidden="true"></i> Search</button>
+                                        <button id="cslgAnisongdbToggleFiltersButton" class="btn btn-default" type="button">Filters <i class="fa fa-caret-down" aria-hidden="true"></i></button>
                                     </div>
-                                    <div class="cslgField cslgGrow">
-                                        <input id="cslgAnisongdbQueryInput" class="form-control" type="text">
+                                    <div id="cslgFileUploadRow">
+                                        <label for="cslgFileUploadInput" class="sr-only">Upload song list JSON</label>
+                                        <input id="cslgFileUploadInput" type="file" accept=".json">
                                     </div>
-                                    <div class="cslgActions">
-                                        <button id="cslgAnisongdbSearchButtonGo" class="btn btn-default" type="button">Go</button>
-                                        <button id="cslgAnisongdbFilterDropdownButton" class="btn btn-default" type="button">Filters <i class="fa fa-caret-down" aria-hidden="true"></i></button>
+                                    <div id="cslgPreviousGameRow" class="cslgToolbar">
+                                        <select id="cslgPreviousGameSelect" class="form-control"></select>
+                                        <button id="cslgPreviousGameLoadButton" class="btn btn-default" type="button">Load</button>
                                     </div>
-                                </div>
-                                <div id="cslgAnisongdbFilterOptions" style="display: none;">
-                                    <div class="cslgFormRow">
-                                        <div class="cslgRowTitle">Matching</div>
-                                        <div class="cslgCheckGroup">
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbPartialCheckbox" type="checkbox" checked> Partial match</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbMatchCaseCheckbox" type="checkbox"> Match case</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbIgnoreDuplicatesCheckbox" type="checkbox"> Ignore duplicates</label>
-                                        </div>
-                                    </div>
-                                    <div class="cslgFormRow">
-                                        <div class="cslgRowTitle">Song types</div>
-                                        <div class="cslgCheckGroup">
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbOPCheckbox" type="checkbox" checked> OP</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbEDCheckbox" type="checkbox" checked> ED</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbINCheckbox" type="checkbox" checked> IN</label>
-                                        </div>
-                                    </div>
-                                    <div class="cslgFormRow">
-                                        <div class="cslgRowTitle">Broadcasts</div>
-                                        <div class="cslgCheckGroup">
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbNormalCheckbox" type="checkbox" checked> Normal</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbDubCheckbox" type="checkbox" checked> Dubs</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
-                                        </div>
-                                    </div>
-                                    <div class="cslgFormRow">
-                                        <div class="cslgRowTitle">Performance</div>
-                                        <div class="cslgCheckGroup">
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbStandardCheckbox" type="checkbox" checked> Standard</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbCharacterCheckbox" type="checkbox" checked> Character</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbChantingCheckbox" type="checkbox" checked> Chanting</label>
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbInstrumentalCheckbox" type="checkbox" checked> Instrumental</label>
-                                        </div>
-                                    </div>
-                                    <div class="cslgFormRow">
-                                        <div class="cslgRowTitle">Credits</div>
-                                        <div class="cslgCreatorFilters">
-                                            <label class="cslgCheckbox"><input id="cslgAnisongdbArrangementCheckbox" type="checkbox" checked> Arrangements</label>
-                                            <label class="cslgLimitField"><span>Max other people</span><input id="cslgAnisongdbMaxOtherPeopleInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
-                                            <label class="cslgLimitField"><span>Min group members</span><input id="cslgAnisongdbMinGroupMembersInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
-                                        </div>
+                                    <div id="cslgFilterListRow" class="cslgToolbar">
+                                        <select id="cslgFilterModeSelect" class="form-control"><option>Keep</option><option>Remove</option></select>
+                                        <select id="cslgFilterKeySelect" class="form-control">
+                                            <option>Anime</option><option>Artist</option><option>Song Name</option>
+                                            <option>Song Type</option><option>Anime Type</option><option>Difficulty</option>
+                                            <option>Vintage</option><option>Rebroadcast</option><option>Dub</option>
+                                            <option>Correct</option><option>Incorrect</option>
+                                        </select>
+                                        <input id="cslgFilterListInput" class="form-control" type="text">
+                                        <button id="cslgFilterListApplyButton" class="btn btn-default" type="button">Apply</button>
+                                        <label class="cslgCheckbox"><input id="cslgFilterListMatchCaseCheckbox" type="checkbox"> Case sensitive</label>
                                     </div>
                                 </div>
                             </div>
-                            <div id="cslgFileUploadRow">
-                                <label for="cslgFileUpload" class="sr-only">Upload song list JSON</label>
-                                <input id="cslgFileUpload" type="file" accept=".json">
-                            </div>
-                            <div id="cslgPreviousGameRow" class="cslgToolbar">
-                                <div class="cslgField cslgGrow"><select id="cslgPreviousGameSelect" class="form-control"></select></div>
-                                <button id="cslgPreviousGameButtonGo" class="btn btn-default" type="button">Go</button>
-                            </div>
-                            <div id="cslgFilterListRow" class="cslgToolbar">
-                                <select id="cslgFilterModeSelect" class="form-control"><option>Keep</option><option>Remove</option></select>
-                                <select id="cslgFilterKeySelect" class="form-control">
-                                    <option>Anime</option><option>Artist</option><option>Song Name</option>
-                                    <option>Song Type</option><option>Anime Type</option><option>Difficulty</option>
-                                    <option>Vintage</option><option>Rebroadcast</option><option>Dub</option>
-                                    <option>Correct</option><option>Incorrect</option>
-                                </select>
-                                <input id="cslgFilterListInput" class="form-control" type="text">
-                                <div class="cslgActions">
-                                    <button id="cslgFilterListButtonGo" class="btn btn-default" type="button">Go</button>
-                                    <label class="cslgCheckbox"><input id="cslgFilterListCaseCheckbox" type="checkbox"> Case sensitive</label>
+                            <div id="cslgAnisongdbFilterOptions" style="display: none;">
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Matching</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbPartialMatchCheckbox" type="checkbox" checked> Partial match</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbMatchCaseCheckbox" type="checkbox"> Match case</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbIgnoreDuplicatesCheckbox" type="checkbox"> Ignore duplicates</label>
+                                    </div>
                                 </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Song types</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbOpeningCheckbox" type="checkbox" checked> OP</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbEndingCheckbox" type="checkbox" checked> ED</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbInsertCheckbox" type="checkbox" checked> IN</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Broadcasts</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbNormalCheckbox" type="checkbox" checked> Normal</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbDubCheckbox" type="checkbox" checked> Dubs</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Performance</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbStandardCheckbox" type="checkbox" checked> Standard</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbCharacterCheckbox" type="checkbox" checked> Character</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbChantingCheckbox" type="checkbox" checked> Chanting</label>
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbInstrumentalCheckbox" type="checkbox" checked> Instrumental</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Credits</div>
+                                    <div class="cslgCreatorFilters">
+                                        <label class="cslgCheckbox"><input id="cslgAnisongdbArrangementCheckbox" type="checkbox" checked> Arrangements</label>
+                                        <label class="cslgLimitField"><span>Max other people</span><input id="cslgAnisongdbMaxOtherPeopleInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
+                                        <label class="cslgLimitField"><span>Min group members</span><input id="cslgAnisongdbMinGroupMembersInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="cslgActionRow">
+                                <strong id="cslgSongListCount">Songs: 0</strong>
+                                <button id="cslgSongListMergeAllButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Add all to merged</button>
+                                <button id="cslgClearSongListButton" class="btn btn-default btn-sm cslgPush" type="button"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
                             </div>
                             <div class="cslgTableScroll">
-                                <table id="cslgSongListTable" class="amqScriptStripedTable">
-                                    <thead>
-                                        <tr>
-                                            <th class="number">#</th>
-                                            <th class="song">Song</th>
-                                            <th class="artist">Artist</th>
-                                            <th class="difficulty">Dif</th>
-                                            <th class="action"></th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                    </tbody>
+                                <table id="cslgSongListTable" class="amqScriptStripedTable cslgPlaylistTable">
+                                    <thead></thead>
+                                    <tbody></tbody>
                                 </table>
                                 <div id="cslgSongListWarning"></div>
                             </div>
                         </div>
                         <div id="cslgQuizSettingsContainer" class="tabSection" data-tab="cslgQuizSettings">
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Quiz</div>
-                                <div class="cslgFields cslgQuizFields">
-                                    <label class="cslgField">
-                                        <span>Songs</span><input class="form-control" id="cslgSettingsSongs" type="text" inputmode="numeric">
-                                    </label>
-                                    <label class="cslgField">
-                                        <span>Guess time (s)</span><input class="form-control" id="cslgSettingsGuessTime" type="text" inputmode="numeric">
-                                    </label>
-                                    <label class="cslgField">
-                                        <span>Extra time (s)</span><input class="form-control" id="cslgSettingsExtraGuessTime" type="text" inputmode="numeric">
-                                    </label>
-                                    <label class="cslgField">
-                                        <span>Scoring</span>
-                                        <select class="form-control" id="cslgSettingsScoreType">
-                                            <option value="1">Count</option>
-                                            <option value="4">Lives</option>
-                                        </select>
-                                    </label>
-                                    <label id="cslgSettingsLivesLabel" class="cslgField" style="display: none;">
-                                        <span># lives</span>
-                                        <select class="form-control" id="cslgSettingsLives">
-                                            <option value="1">1</option>
-                                            <option value="2">2</option>
-                                            <option value="3" selected>3</option>
-                                            <option value="4">4</option>
-                                            <option value="5">5</option>
-                                        </select>
-                                    </label>
+                            <div class="cslgToolbar">
+                                <label class="cslgField">
+                                    <span>Songs</span><input class="form-control" id="cslgQuizSongCountInput" type="number" min="1">
+                                </label>
+                                <label class="cslgField">
+                                    <span>Guess time (s)</span><input class="form-control" id="cslgQuizGuessTimeInput" type="number" min="1" max="99">
+                                </label>
+                                <label class="cslgField">
+                                    <span>Extra time (s)</span><input class="form-control" id="cslgQuizExtraGuessTimeInput" type="number" min="0" max="15">
+                                </label>
+                                <label class="cslgField">
+                                    <span>Scoring</span>
+                                    <select class="form-control" id="cslgQuizScoringSelect">
+                                        <option value="1">Count</option>
+                                        <option value="4">Lives</option>
+                                    </select>
+                                </label>
+                                <label id="cslgQuizStartingLivesLabel" class="cslgField" style="display: none;">
+                                    <span>Lives</span>
+                                    <select class="form-control" id="cslgQuizStartingLivesInput">
+                                        <option value="1">1</option>
+                                        <option value="2">2</option>
+                                        <option value="3" selected>3</option>
+                                        <option value="4">4</option>
+                                        <option value="5">5</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Song types</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgSettingsOpeningCheckbox" type="checkbox" checked> OP</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsEndingCheckbox" type="checkbox" checked> ED</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsInsertCheckbox" type="checkbox" checked> IN</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Anime types</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgSettingsTvCheckbox" type="checkbox" checked> TV</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsMovieCheckbox" type="checkbox" checked> Movie</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsOvaCheckbox" type="checkbox" checked> OVA</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsOnaCheckbox" type="checkbox" checked> ONA</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsSpecialCheckbox" type="checkbox" checked> Special</label>
+                                        <label class="cslgCheckbox" title="Includes Doujin and any unlisted or missing anime type"><input id="cslgSettingsOtherCheckbox" type="checkbox" checked> Other</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Broadcast</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgSettingsDubCheckbox" type="checkbox" checked> Dubs</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Past guesses</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgSettingsCorrectGuessCheckbox" type="checkbox" checked> Correct</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsIncorrectGuessCheckbox" type="checkbox" checked> Wrong</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Gameplay</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgSettingsFastSkipCheckbox" type="checkbox"> Fast skip</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsFullSongRangeCheckbox" type="checkbox"> Full song range</label>
+                                    </div>
                                 </div>
                             </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Song types</div>
-                                <div class="cslgCheckGroup">
-                                    <label class="cslgCheckbox"><input id="cslgSettingsOPCheckbox" type="checkbox" checked> OP</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsEDCheckbox" type="checkbox" checked> ED</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsINCheckbox" type="checkbox" checked> IN</label>
-                                </div>
+                            <div class="cslgToolbar">
+                                <label class="cslgField"><span>Sample point (%)</span><input class="form-control" id="cslgQuizSampleRangeInput" type="text"></label>
+                                <label class="cslgField"><span>Difficulty (%)</span><input class="form-control" id="cslgQuizDifficultyRangeInput" type="text"></label>
+                                <label class="cslgField">
+                                    <span>Song order</span>
+                                    <select class="form-control" id="cslgSongOrderSelect">
+                                        <option value="random">Random</option>
+                                        <option value="ascending">Ascending</option>
+                                        <option value="descending">Descending</option>
+                                    </select>
+                                </label>
+                                <label class="cslgField">
+                                    <span>File host</span>
+                                    <select class="form-control" id="cslgHostOverrideSelect">
+                                        <option value="0">Default</option>
+                                        <option value="1">EU (eudist)</option>
+                                        <option value="2">NA1 (nawdist)</option>
+                                        <option value="3">NA2 (naedist)</option>
+                                    </select>
+                                </label>
                             </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Anime types</div>
-                                <div class="cslgCheckGroup">
-                                    <label class="cslgCheckbox"><input id="cslgSettingsTVCheckbox" type="checkbox" checked> TV</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsMovieCheckbox" type="checkbox" checked> Movie</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsOVACheckbox" type="checkbox" checked> OVA</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsONACheckbox" type="checkbox" checked> ONA</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsSpecialCheckbox" type="checkbox" checked> Special</label>
-                                    <label class="cslgCheckbox" title="Includes Doujin and any unlisted or missing anime type"><input id="cslgSettingsOtherCheckbox" type="checkbox" checked> Other</label>
-                                </div>
-                            </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Broadcasts</div>
-                                <div class="cslgCheckGroup">
-                                    <label class="cslgCheckbox"><input id="cslgSettingsDubCheckbox" type="checkbox" checked> Dubs</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
-                                </div>
-                            </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Previous guesses</div>
-                                <div class="cslgCheckGroup">
-                                    <label class="cslgCheckbox"><input id="cslgSettingsCorrectGuessCheckbox" type="checkbox" checked> Correct</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsIncorrectGuessCheckbox" type="checkbox" checked> Wrong</label>
-                                </div>
-                            </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Gameplay</div>
-                                <div class="cslgCheckGroup">
-                                    <label class="cslgCheckbox"><input id="cslgSettingsFastSkipCheckbox" type="checkbox"> Fast skip</label>
-                                    <label class="cslgCheckbox"><input id="cslgSettingsFullSongRangeCheckbox" type="checkbox"> Full song range</label>
-                                </div>
-                            </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Ranges</div>
-                                <div class="cslgFields">
-                                    <label class="cslgField"><span>Sample point (%)</span><input class="form-control" id="cslgSettingsStartPoint" type="text"></label>
-                                    <label class="cslgField"><span>Difficulty (%)</span><input class="form-control" id="cslgSettingsDifficulty" type="text"></label>
-                                </div>
-                            </div>
-                            <div class="cslgFormRow">
-                                <div class="cslgRowTitle">Playback</div>
-                                <div class="cslgFields">
-                                    <label class="cslgField">
-                                        <span>Song order</span>
-                                        <select class="form-control" id="cslgSongOrderSelect">
-                                            <option value="random">Random</option>
-                                            <option value="ascending">Ascending</option>
-                                            <option value="descending">Descending</option>
-                                        </select>
-                                    </label>
-                                    <label class="cslgField">
-                                        <span>File host override</span>
-                                        <select class="form-control" id="cslgHostOverrideSelect">
-                                            <option value="0">Default</option>
-                                            <option value="1">EU (eudist)</option>
-                                            <option value="2">NA1 (nawdist)</option>
-                                            <option value="3">NA2 (naedist)</option>
-                                        </select>
-                                    </label>
-                                </div>
-                            </div>
+                            <small id="cslgMatchCount"></small>
                         </div>
                         <div id="cslgAnswerContainer" class="tabSection" data-tab="cslgAnswer">
-                            <div class="cslgToolbar">
-                                <div class="cslgField"><input id="cslgOldAnswerInput" class="form-control" type="text" placeholder="Old answer"></div>
-                                <div class="cslgField"><input id="cslgNewAnswerInput" class="form-control" type="text" placeholder="New answer"></div>
-                                <button id="cslgAnswerButtonAdd" class="btn btn-default" type="button">Add</button>
+                            <div class="cslgActionRow">
+                                <h4>Answer replacements</h4>
+                                <span id="cslgAnswerStatus" class="cslgPush">No list loaded</span>
                             </div>
-                            <div id="cslgAnswerText" class="cslgStatus">No list loaded</div>
+                            <div class="progress" id="cslgAnswerProgress"><div class="progress-bar progress-bar-success"></div></div>
+                            <div class="cslgToolbar">
+                                <label class="cslgField"><span>Imported title</span><input id="cslgOldAnswerInput" class="form-control" type="text" placeholder="Choose a row or enter a title"></label>
+                                <label class="cslgField"><span>AMQ autocomplete</span><input id="cslgNewAnswerInput" class="form-control" type="text" placeholder="Replacement title"></label>
+                                <button id="cslgApplyAnswerReplacementButton" class="btn btn-primary" type="button">Apply</button>
+                            </div>
                             <div class="cslgTableScroll cslgAnswerScroll">
                                 <table id="cslgAnswerTable" class="amqScriptStripedTable">
                                     <thead>
                                         <tr>
-                                            <th class="oldName">Old</th>
-                                            <th class="newName">New</th>
+                                            <th class="oldName">Imported title</th>
+                                            <th class="newName">Accepted answer</th>
                                             <th class="edit"></th>
                                         </tr>
                                     </thead>
@@ -1454,36 +1403,27 @@ function createCslSettingsModal() {
                                     </tbody>
                                 </table>
                             </div>
-                            <p class="help-block">Use this window to replace invalid answers from your imported song list with valid answers from AMQ's autocomplete.</p>
+                            <p class="help-block">Use this window to replace invalid answers from your imported song list with valid answers from AMQ's autocomplete. Apply an empty replacement to clear a saved answer.</p>
                         </div>
                         <div id="cslgMergeContainer" class="tabSection" data-tab="cslgMerge">
-                            <h4 class="cslgSectionHeading">Merge song lists</h4>
-                            <div class="cslgToolbar">
-                                <div class="cslgGrow cslgStatus">
-                                    <div id="cslgMergeCurrentCount">Current song list: 0 songs</div>
-                                    <div id="cslgMergeTotalCount">Merged song list: 0 songs</div>
+                            <div class="cslgStack">
+                                <div class="cslgActionRow">
+                                    <strong id="cslgMergeCurrentCount">0 current songs</strong>
+                                    <button id="cslgMergeCurrentListButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Merge current list</button>
+                                    <button id="cslgUseMergedListButton" class="btn btn-primary cslgPush" type="button">Use merged list <i class="fa fa-arrow-right" aria-hidden="true"></i></button>
                                 </div>
-                                <div class="cslgActions">
-                                    <button id="cslgMergeButton" class="btn btn-default" type="button">Merge</button>
-                                    <button id="cslgMergeClearButton" class="btn btn-warning" type="button">Clear</button>
-                                    <button id="cslgMergeDownloadButton" class="btn btn-success" type="button">Download</button>
+                                <div class="cslgActionRow">
+                                    <strong id="cslgMergeTotalCount">0 merged songs</strong>
+                                    <button id="cslgMergeDownloadButton" class="btn btn-default btn-sm cslgPush" type="button"><i class="fa fa-download" aria-hidden="true"></i> Download JSON</button>
+                                    <button id="cslgMergeClearButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
                                 </div>
                             </div>
                             <div class="cslgTableScroll">
-                                <table id="cslgMergedSongListTable" class="amqScriptStripedTable">
-                                    <thead>
-                                        <tr>
-                                            <th class="number">#</th>
-                                            <th class="anime">Anime</th>
-                                            <th class="songType">Type</th>
-                                            <th class="action"></th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                    </tbody>
+                                <table id="cslgMergedSongListTable" class="amqScriptStripedTable cslgPlaylistTable">
+                                    <thead></thead>
+                                    <tbody></tbody>
                                 </table>
                             </div>
-                            <p class="help-block hidden">1. Load some songs into the table in the song list tab<br>2. Come back to this tab<br>3. Click "merge" to add everything from that list to a new combined list<br>4. Repeat steps 1-3 as many times as you want<br>5. Click "download" to download the new json file<br>6. Upload the file in the song list tab and play</p>
                         </div>
                         <div id="cslgHotkeyContainer" class="tabSection" data-tab="cslgHotkey">
                             <table id="cslgHotkeyTable">
@@ -1498,55 +1438,66 @@ function createCslSettingsModal() {
                             </table>
                         </div>
                         <div id="cslgListImportContainer" class="tabSection" data-tab="cslgListImport">
-                            <h4 class="cslgSectionHeading">Import list from username</h4>
+                            <h4>Import an anime list</h4>
                             <div class="cslgToolbar">
                                 <div class="cslgField">
-                                    <select id="cslgListImportSelect" class="form-control"><option>myanimelist</option><option>anilist</option></select>
+                                    <select id="cslgListImportSourceSelect" class="form-control"><option value="myanimelist">MyAnimeList</option><option value="anilist">AniList</option></select>
                                 </div>
-                                <div class="cslgField"><input id="cslgListImportUsernameInput" class="form-control" type="text" placeholder="username"></div>
-                                <button id="cslgListImportStartButton" class="btn btn-default" type="button">Go</button>
+                                <div class="cslgField"><input id="cslgListImportUsernameInput" class="form-control" type="text" placeholder="Username"></div>
+                                <button id="cslgListImportStartButton" class="btn btn-primary" type="button">Import</button>
                             </div>
-                            <div class="cslgCheckGroup cslgBlock">
+                            <div class="cslgCheckGroup">
                                 <label class="cslgCheckbox"><input id="cslgListImportWatchingCheckbox" type="checkbox" checked> Watching</label>
                                 <label class="cslgCheckbox"><input id="cslgListImportCompletedCheckbox" type="checkbox" checked> Completed</label>
-                                <label class="cslgCheckbox"><input id="cslgListImportHoldCheckbox" type="checkbox" checked> On hold</label>
+                                <label class="cslgCheckbox"><input id="cslgListImportOnHoldCheckbox" type="checkbox" checked> On hold</label>
                                 <label class="cslgCheckbox"><input id="cslgListImportDroppedCheckbox" type="checkbox" checked> Dropped</label>
                                 <label class="cslgCheckbox"><input id="cslgListImportPlanningCheckbox" type="checkbox" checked> Planning</label>
                             </div>
-                            <h4 id="cslgListImportText" class="cslgStatus"></h4>
-                            <div id="cslgListImportActionContainer" class="cslgActions cslgBlock" style="display: none;">
-                                <button id="cslgListImportMoveButton" class="btn btn-default" type="button">Move to song list</button>
-                                <button id="cslgListImportDownloadButton" class="btn btn-default" type="button">Download</button>
+                            <h4 id="cslgListImportStatus" class="cslgStatus"></h4>
+                            <div id="cslgListImportActionContainer" class="cslgActions" style="display: none;">
+                                <button id="cslgListImportUseButton" class="btn btn-primary" type="button">Use as song list</button>
+                                <button id="cslgListImportMergeButton" class="btn btn-default" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Add to merged</button>
+                                <button id="cslgListImportDownloadButton" class="btn btn-default" type="button"><i class="fa fa-download" aria-hidden="true"></i> Download JSON</button>
                             </div>
                         </div>
                         <div id="cslgInfoContainer" class="tabSection" data-tab="cslgInfo">
-                            <h4 class="cslgSectionHeading">Script info</h4>
-                            <div>Created by: kempanator</div>
-                            <div>Version: ${GM_info.script.version}</div>
-                            <div class="cslgActions"><a href="https://github.com/kempanator/amq-scripts/blob/main/amqCustomSongListGame.user.js" target="_blank">Github</a><a href="https://github.com/kempanator/amq-scripts/raw/main/amqCustomSongListGame.user.js" target="_blank">Install</a></div>
-                            <h4 class="cslgSectionHeading cslgBlock">Custom CSS</h4>
-                            <div class="cslgCSSSetting">
-                                <div class="cslgToolbar">
-                                    <label for="cslgCSLButtonCSSInput">#lnCustomSongListButton right:</label>
-                                    <div class="cslgField"><input id="cslgCSLButtonCSSInput" class="form-control" type="text"></div>
-                                </div>
-                                <div class="cslgActions">
-                                    <button id="cslgResetCSSButton" class="btn btn-default" type="button">Reset</button><button id="cslgApplyCSSButton" class="btn btn-default" type="button">Save</button>
+                            <div class="cslgActionRow">
+                                <h4>AMQ Custom Song List Game <span class="cslgVersion">v${GM_info.script.version}</span></h4>
+                                <span>by kempanator</span>
+                                <div class="cslgActions cslgPush">
+                                    <a href="https://github.com/kempanator/amq-scripts/blob/main/amqCustomSongListGame.user.js" target="_blank"><i class="fa fa-github" aria-hidden="true"></i> GitHub</a>
+                                    <a href="https://github.com/kempanator/amq-scripts/raw/main/amqCustomSongListGame.user.js" target="_blank"><i class="fa fa-download" aria-hidden="true"></i> Install</a>
                                 </div>
                             </div>
-                            <h4 class="cslgSectionHeading cslgBlock">Prompt all players</h4>
-                            <div class="cslgActions">
-                                <button id="cslgPromptAllVersionButton" class="btn btn-default" type="button">Version</button>
-                                <button id="cslgPromptAllAutocompleteButton" class="btn btn-default" type="button">Autocomplete</button>
-                                <button id="cslgPromptAllMessagesButton" class="btn btn-default" type="button">Messages</button>
-                            </div>
-                            <div class="cslgCheckGroup cslgBlock"><label class="cslgCheckbox"><input id="cslgShowCSLMessagesCheckbox" type="checkbox"> Show CSL messages</label></div>
-                            <div class="cslgBlock"><label class="cslgField"><span>MAL client ID</span><input id="cslgMalClientIdInput" class="form-control" type="text" placeholder="MAL Client ID"></label></div>
+                            <section class="cslgStack">
+                                <h4>Lobby checks</h4>
+                                <p>As host, clicking these will broadcast a CSL command. All players will reply automatically in chat.</p>
+                                <div class="cslgLobbyChecks">
+                                    <button id="cslgPromptAllVersionButton" class="btn btn-default" type="button">Version</button>
+                                    <span>CSL script version</span>
+                                    <button id="cslgPromptAllAutocompleteButton" class="btn btn-default" type="button">Autocomplete</button>
+                                    <span>AMQ’s list of anime titles</span>
+                                    <button id="cslgPromptAllMessagesButton" class="btn btn-default" type="button">Messages</button>
+                                    <span>See CSL command data in chat</span>
+                                </div>
+                                <div class="cslgCheckGroup"><label class="cslgCheckbox"><input id="cslgShowCslMessagesCheckbox" type="checkbox"> Show CSL messages in my chat</label></div>
+                            </section>
+                            <section class="cslgStack">
+                                <h4>Preferences</h4>
+                                <div class="cslgToolbar cslgPreferences">
+                                    <label class="cslgField"><span>MyAnimeList client ID for list imports</span><input id="cslgMalClientIdInput" class="form-control" type="text" placeholder="MAL client ID"></label>
+                                    <div class="cslgToolbar">
+                                        <label class="cslgField"><span>Lobby button position (CSS right offset)</span><input id="cslgLobbyButtonOffsetInput" class="form-control" type="text"></label>
+                                        <button id="cslgResetLobbyButtonOffsetButton" class="btn btn-default" type="button">Reset</button>
+                                        <button id="cslgSaveLobbyButtonOffsetButton" class="btn btn-default" type="button">Save</button>
+                                    </div>
+                                </div>
+                            </section>
                         </div>
                     </div>
                     <div class="modal-footer">
-                        <button id="cslgExitButton" class="btn btn-default" data-dismiss="modal">Exit</button>
-                        <button id="cslgStartButton" class="btn btn-primary">Start</button>
+                        <strong id="cslgQuizSummary"></strong>
+                        <button id="cslgStartButton" class="btn btn-primary"><i class="fa fa-play" aria-hidden="true"></i> Start CSL Quiz</button>
                     </div>
                 </div>
             </div>
@@ -1556,7 +1507,12 @@ function createCslSettingsModal() {
 
 // Connect the modal tabs and each editor panel's controls
 function bindWindowControls() {
-    $("#cslgSettingsModal").on("hide.bs.modal", event => hideHoverHelp($(event.currentTarget)));
+    $("#cslgSettingsModal")
+        .on("shown.bs.modal", () => {
+            editor.refresh();
+            editor.updateCounts();
+        })
+        .on("hide.bs.modal", closeCslMediaPopover);
     $("#cslgTabContainer").on("click", ".tab[data-tab]", event => {
         switchTab(event.currentTarget.dataset.tab);
     });
@@ -1570,42 +1526,130 @@ function bindWindowControls() {
     bindAnswerReplacementControls();
 }
 
-// Add the current songs without repeating an existing playlist appearance
+// Own playlist mutations and refresh only the tables affected by each action
+class CslSongListEditor {
+    songs = [];
+    merged = [];
+    imported = [];
+    view = [];
+    sort = { column: null, ascending: true };
+    tab = "cslgSongList";
+    dirty = new Set(["cslgSongList", "cslgMerge"]);
+    request = 0;
+    importRunning = false;
+
+    cancelSearch() {
+        this.search?.abort();
+        this.search = undefined;
+        return ++this.request;
+    }
+
+    replaceSongs(songs, { resetSort = false, warning = "", normalized = false } = {}) {
+        this.cancelSearch();
+        if (resetSort) changeTableSort(this.sort);
+        this.songs = normalized ? songs : mergeCslAnimeAnswers(songs);
+        this.view = [];
+        $("#cslgSongListWarning").text(warning);
+        this.updateCounts();
+        this.refresh("cslgSongList", "cslgAnswer");
+    }
+
+    merge(songs) {
+        this.setMerged(mergeCslSongs(this.merged, songs));
+    }
+
+    setMerged(songs) {
+        this.merged = songs;
+        this.updateCounts();
+        this.refresh("cslgMerge");
+    }
+
+    // Commit the displayed order only after a manual move, leaving ordinary sorting display-only
+    moveRow(row, target, merged) {
+        const from = row.sectionRowIndex;
+        const body = row.parentNode;
+        const songs = merged ? this.merged : this.view;
+        if (target === from || target < 0 || target >= songs.length) return;
+        closeCslMediaPopover();
+        const other = body.rows[target];
+        songs.splice(target, 0, songs.splice(from, 1)[0]);
+        if (target < from) other.before(row);
+        else other.after(row);
+        if (!merged) {
+            this.cancelSearch();
+            this.songs = [...this.view];
+            changeTableSort(this.sort);
+            $("#cslgSongListTable th .cslgSortCaret").remove();
+            this.updateCounts();
+        }
+        renumberCslRows(body, Math.min(from, target), Math.max(from, target));
+    }
+
+    // Delete from the underlying playlist even when the current view is sorted
+    remove(row, merged) {
+        const index = row.sectionRowIndex;
+        const body = row.parentNode;
+        if (merged) this.merged.splice(index, 1);
+        else {
+            this.cancelSearch();
+            const [song] = this.view.splice(index, 1);
+            this.songs.splice(this.songs.indexOf(song), 1);
+            mergeCslAnimeAnswers(this.songs);
+            this.refresh("cslgAnswer");
+        }
+        row.remove();
+        renumberCslRows(body, index, body.rows.length - 1);
+        this.updateCounts();
+    }
+
+    updateCounts() {
+        const count = this.songs.length;
+        const merged = this.merged.length;
+        $("#cslgSongListCount").text(count + (count === 1 ? " song" : " songs"));
+        $("#cslgMergeCurrentCount").text(count + (count === 1 ? " current song" : " current songs"));
+        $("#cslgMergeTotalCount").text(merged + (merged === 1 ? " merged song" : " merged songs"));
+        $("#cslgMergeBadge").text(merged || "");
+        if (!$("#cslgSettingsModal").is(":visible")) return;
+        $("#cslgUseMergedListButton, #cslgMergeDownloadButton, #cslgMergeClearButton").prop("disabled", !merged);
+        $("#cslgMergeCurrentListButton, #cslgSongListMergeAllButton, #cslgClearSongListButton").prop("disabled", !count);
+        updateCslQuizSummary();
+    }
+
+    // Keep hidden tabs dirty until selected, including changes made by hotkeys
+    refresh(...tabs) {
+        for (const tab of tabs) this.dirty.add(tab);
+        if (!this.dirty.has(this.tab) || !$("#cslgSettingsModal").is(":visible")) return;
+        if (this.tab === "cslgSongList") createSongListTable(false);
+        if (this.tab === "cslgMerge") createSongListTable(true);
+        if (this.tab === "cslgAnswer") createAnswerTable();
+        this.dirty.delete(this.tab);
+    }
+}
+
+// Add the current playlist to the merged list
 function mergeCurrentSongList() {
-    mergedSongList = mergeCslSongs(mergedSongList, songList);
-    createMergedSongListTable();
+    editor.merge(editor.songs);
 }
 
-// Cancel pending searches before clearing the current editor list
+// Clear the active playlist and any outstanding search
 function clearCurrentSongList() {
-    cancelSongSearch();
-    songList = [];
-    createSongListTable();
+    editor.replaceSongs([]);
 }
 
-// Copy the merged playlist into the current editor list
+// Preserve the merged list's order independently of future edits
 function transferMergedToCurrentSongList() {
-    cancelSongSearch();
-    songList = Array.from(mergedSongList);
-    createSongListTable();
+    editor.replaceSongs([...editor.merged], { resetSort: true });
 }
 
-// Advance through the existing song, anime, and media table views
-function cycleSongListTableView() {
-    songListTableView = (songListTableView + 1) % 3;
-    createSongListTable();
-}
-
-// Clear the merged list and refresh its table
+// Clear the merged playlist
 function clearMergedSongList() {
-    mergedSongList = [];
-    createMergedSongListTable();
+    editor.setMerged([]);
 }
 
 // Download the merged playlist or explain why there is nothing to save
 function downloadMergedSongList() {
-    if (mergedSongList.length) {
-        downloadJson(mergedSongList, "merged.json");
+    if (editor.merged.length) {
+        downloadJson(editor.merged, "merged.json");
     }
     else {
         messageDisplayer.displayMessage("No songs", "Add some songs to the merged song list");
@@ -1618,26 +1662,24 @@ async function importSongListFile() {
     this.value = "";
     if (!file) return;
 
-    const request = cancelSongSearch();
+    const request = editor.cancelSearch();
     try {
         const text = await file.text();
-        if (request !== searchRequest) return;
+        if (request !== editor.request) return;
         handleData(JSON.parse(text));
-        if (!songList.length) messageDisplayer.displayMessage("0 song links found");
+        if (!editor.songs.length) messageDisplayer.displayMessage("0 song links found");
     }
     catch (error) {
-        if (request !== searchRequest) return;
+        if (request !== editor.request) return;
         console.error(error);
+        editor.updateCounts();
         messageDisplayer.displayMessage("Upload Error");
     }
-    changeTableSort(songListTableSort);
-    createSongListTable();
-    createAnswerTable();
 }
 
 // Connect the AnisongDB search form and filter panel
 function bindSongSearchControls() {
-    $("#cslgAnisongdbSearchButtonGo").on("click", () => {
+    $("#cslgAnisongdbSearchButton").on("click", () => {
         anisongdbDataSearch();
     });
     $("#cslgAnisongdbQueryInput").on("keypress", (event) => {
@@ -1646,7 +1688,7 @@ function bindSongSearchControls() {
         }
     });
     // Keep the filter panel and its disclosure icon in sync
-    $("#cslgAnisongdbFilterDropdownButton").on("click", function () {
+    $("#cslgAnisongdbToggleFiltersButton").on("click", function () {
         $(this).find("i").toggleClass("fa-caret-down fa-caret-up");
         $("#cslgAnisongdbFilterOptions").stop(true, true).slideToggle(150);
     });
@@ -1654,18 +1696,13 @@ function bindSongSearchControls() {
 
 // Bind imports, filters, and bulk actions for the current song list
 function bindSongListToolbarControls() {
-    $("#cslgFileUpload").on("change", importSongListFile);
-    $("#cslgPreviousGameButtonGo").on("click", () => {
+    $("#cslgFileUploadInput").on("change", importSongListFile);
+    $("#cslgPreviousGameLoadButton").on("click", () => {
         const id = $("#cslgPreviousGameSelect").val();
         const found = Object.values(songHistoryWindow.tabs[2].gameMap).find(game => game.quizId === id);
-        if (found) {
-            handleData(found.songTable.rows);
-            changeTableSort(songListTableSort);
-            createSongListTable();
-            createAnswerTable();
-        }
+        if (found) handleData(found.songTable.rows);
     });
-    $("#cslgFilterListButtonGo").on("click", () => {
+    $("#cslgFilterListApplyButton").on("click", () => {
         filterSongList();
     });
     $("#cslgFilterListInput").on("keypress", (event) => {
@@ -1673,49 +1710,13 @@ function bindSongListToolbarControls() {
             filterSongList();
         }
     });
-    const buttons = [
-        ["#cslgMergeAllButton", "Add all to merged", mergeCurrentSongList],
-        ["#cslgClearSongListButton", "Clear song list", clearCurrentSongList],
-        ["#cslgTransferSongListButton", "Transfer from merged", transferMergedToCurrentSongList],
-        ["#cslgTableModeButton", "Table mode", cycleSongListTableView]
-    ];
-    for (const [selector, content, onClick] of buttons) {
-        addHoverHelp($(selector).on("click", onClick), { content, container: false });
-    }
-}
-
-// Show hints on hover and dismiss them before a click can act on the UI
-function addHoverHelp($controls, options = {}) {
-    return $controls.popover({
-        placement: "bottom",
-        container: "#gameContainer",
-        animation: false,
-        ...options,
-        trigger: "hover"
-    }).each(function () {
-        const $control = $(this);
-        // Use Bootstrap's hover exit to cancel any delayed show as well
-        const dismiss = () => $control.triggerHandler("mouseleave.popover");
-        $control.on("mouseenter.amqHoverHelp", () => {
-            $control.attr("data-amq-hover-help-active", "");
-            document.addEventListener("click", dismiss, true);
-        });
-        $control.on("hide.bs.popover.amqHoverHelp", () => {
-            $control.removeAttr("data-amq-hover-help-active");
-            document.removeEventListener("click", dismiss, true);
-        });
-    });
-}
-
-// Dismiss active hints before their container is hidden
-function hideHoverHelp($container) {
-    $container.find("[data-amq-hover-help-active]").each(function () {
-        $(this).triggerHandler("mouseleave.popover");
-    });
+    $("#cslgSongListMergeAllButton").on("click", mergeCurrentSongList);
+    $("#cslgClearSongListButton").on("click", clearCurrentSongList);
 }
 
 // Bind the quiz options and the button that validates and starts the game
 function bindQuizSettingsControls() {
+    $("#cslgQuizSettingsContainer").on("input change", "input, select", updateCslQuizSummary);
     $("#cslgSongOrderSelect").on("change", function () {
         songOrderType = this.value;
     });
@@ -1723,17 +1724,119 @@ function bindQuizSettingsControls() {
         fileHostOverride = parseInt(this.value);
     });
     // Show starting lives only when lives scoring is selected
-    $("#cslgSettingsScoreType").on("change", function () {
-        $("#cslgSettingsLivesLabel").toggle(Number(this.value) === quiz.SCORE_TYPE_IDS.LIVES);
+    $("#cslgQuizScoringSelect").on("change", function () {
+        $("#cslgQuizStartingLivesLabel").toggle(Number(this.value) === quiz.SCORE_TYPE_IDS.LIVES);
     });
     $("#cslgStartButton").on("click", () => {
         validateStart();
     });
 }
 
+// Update only the row numbers affected by a move or deletion
+function renumberCslRows(body, first, last) {
+    for (let i = first; i <= last; i++) body.rows[i].cells[0].lastChild.textContent = i + 1;
+}
+
+// Capture the pointer on the table so moving past the scroll area still finishes the drag
+function bindCslRowDrag(selector, merged) {
+    const table = document.querySelector(selector);
+    const scroll = table.parentElement;
+    table.addEventListener("pointerdown", event => {
+        const handle = event.target.closest(".cslgGrip");
+        if (!handle || !event.isPrimary || event.button !== 0) return;
+        event.preventDefault();
+        const row = handle.closest("tr");
+        const body = row.parentNode;
+        const pointer = event.pointerId;
+        let y = event.clientY;
+        let target = row;
+        let frame;
+        const listeners = new AbortController();
+        const options = { signal: listeners.signal };
+        const clearTarget = () => target.classList.remove("cslgDropBefore", "cslgDropAfter");
+        const finish = commit => {
+            listeners.abort();
+            cancelAnimationFrame(frame);
+            clearTarget();
+            row.classList.remove("cslgDragging");
+            scroll.classList.remove("cslgReordering");
+            if (table.hasPointerCapture(pointer)) table.releasePointerCapture(pointer);
+            if (commit && row.parentNode === body && target.parentNode === body) {
+                editor.moveRow(row, target.sectionRowIndex, merged);
+            }
+        };
+        const update = (release = false) => {
+            if (row.parentNode !== body || !scroll.clientHeight) return finish(false);
+            if (!scroll.classList.contains("cslgReordering")) {
+                if (Math.abs(y - event.clientY) < 4) return;
+                row.classList.add("cslgDragging");
+                scroll.classList.add("cslgReordering");
+            }
+            const bounds = scroll.getBoundingClientRect();
+            const top = Math.max(0, bounds.top, table.tHead.getBoundingClientRect().bottom);
+            const bottom = Math.min(window.innerHeight, bounds.bottom);
+            const point = Math.max(top + 1, Math.min(bottom - 2, y));
+            const hit = document.elementFromPoint(bounds.left + bounds.width / 2, point)?.closest("tr");
+            if (hit?.parentNode === body && hit !== target) {
+                clearTarget();
+                target = hit;
+                if (hit !== row) hit.classList.add(hit.sectionRowIndex < row.sectionRowIndex ? "cslgDropBefore" : "cslgDropAfter");
+            }
+            if (release) return;
+            const delta = y < top + 24 ? y - top - 24 : Math.max(0, y - bottom + 24);
+            frame = null;
+            if (delta) {
+                const previous = scroll.scrollTop;
+                scroll.scrollTop += Math.max(-18, Math.min(18, delta / 2));
+                if (previous !== scroll.scrollTop) frame = requestAnimationFrame(() => update());
+            }
+        };
+        table.setPointerCapture(pointer);
+        table.addEventListener("pointermove", e => {
+            if (e.pointerId !== pointer) return;
+            y = e.clientY;
+            if (!frame) frame = requestAnimationFrame(() => {
+                frame = null;
+                update();
+            });
+        }, options);
+        table.addEventListener("pointerup", e => {
+            if (e.pointerId !== pointer) return;
+            y = e.clientY;
+            cancelAnimationFrame(frame);
+            update(true);
+            if (!listeners.signal.aborted) finish(true);
+        }, options);
+        table.addEventListener("lostpointercapture", e => {
+            if (e.pointerId === pointer) finish(false);
+        }, options);
+        document.addEventListener("keydown", e => {
+            if (e.key === "Escape") {
+                e.stopPropagation();
+                finish(false);
+            }
+        }, { ...options, capture: true });
+        table.addEventListener("pointercancel", e => {
+            if (e.pointerId === pointer) finish(false);
+        }, options);
+    });
+    table.addEventListener("keydown", event => {
+        if (!event.target.closest(".cslgGrip") || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const row = event.target.closest("tr");
+        editor.moveRow(row, row.sectionRowIndex + (event.key === "ArrowUp" ? -1 : 1), merged);
+        event.target.focus();
+    });
+}
+
 // Bind merged song list actions and row ordering
 function bindMergedSongListControls() {
-    $("#cslgMergeButton").on("click", () => {
+    $("#cslgUseMergedListButton").on("click", () => {
+        transferMergedToCurrentSongList();
+        switchTab("cslgSongList");
+    });
+    $("#cslgMergeCurrentListButton").on("click", () => {
         mergeCurrentSongList();
     });
     $("#cslgMergeClearButton").on("click", () => {
@@ -1742,32 +1845,6 @@ function bindMergedSongListControls() {
     $("#cslgMergeDownloadButton").on("click", () => {
         downloadMergedSongList();
     });
-    $("#cslgMergedSongListTable")
-        .on("click", "i.fa-chevron-up", function () {
-            const index = $(this).closest("tr").index();
-            if (index > 0) {
-                [mergedSongList[index], mergedSongList[index - 1]] = [mergedSongList[index - 1], mergedSongList[index]];
-                createMergedSongListTable();
-            }
-        })
-        .on("click", "i.fa-chevron-down", function () {
-            const index = $(this).closest("tr").index();
-            if (index < mergedSongList.length - 1) {
-                [mergedSongList[index], mergedSongList[index + 1]] = [mergedSongList[index + 1], mergedSongList[index]];
-                createMergedSongListTable();
-            }
-        })
-        .on("click", "i.fa-trash", function () {
-            const index = $(this).closest("tr").index();
-            mergedSongList.splice(index, 1);
-            createMergedSongListTable();
-        })
-        .on("mouseenter", "i.fa-chevron-up, i.fa-chevron-down, i.fa-trash", function () {
-            $(this).closest("tr").addClass("selected");
-        })
-        .on("mouseleave", "i.fa-chevron-up, i.fa-chevron-down, i.fa-trash", function () {
-            $(this).closest("tr").removeClass("selected");
-        });
 }
 
 // Connect anime-list imports to the editor and JSON downloads
@@ -1780,71 +1857,92 @@ function bindAnimeListImportControls() {
     $("#cslgListImportStartButton").on("click", () => {
         startImport();
     });
-    $("#cslgListImportMoveButton").on("click", () => {
-        if (!importedSongList.length) return;
-        handleData(importedSongList);
-        changeTableSort(songListTableSort);
-        createSongListTable();
-        createAnswerTable();
+    $("#cslgListImportUseButton, #cslgListImportMergeButton").on("click", function () {
+        if (!editor.imported.length) return;
+        try {
+            if (this.id === "cslgListImportUseButton") {
+                handleData(editor.imported);
+                switchTab("cslgSongList");
+            }
+            else {
+                const { songs, warnings } = normalizeCslSongs(editor.imported);
+                if (!songs.length) throw new Error(warnings.join("; "));
+                editor.merge(songs);
+                switchTab("cslgMerge");
+            }
+        }
+        catch (error) {
+            $("#cslgListImportStatus").text(error.message);
+        }
     });
     $("#cslgListImportDownloadButton").on("click", () => {
-        if (!importedSongList.length) return;
-        const listType = $("#cslgListImportSelect").val();
+        if (!editor.imported.length) return;
+        const listType = $("#cslgListImportSourceSelect").val();
         const username = $("#cslgListImportUsernameInput").val().trim();
         const date = new Date();
         const year = String(date.getFullYear());
         const month = String(date.getMonth() + 1).padStart(2, 0);
         const day = String(date.getDate()).padStart(2, 0);
         const fileName = `${username} ${listType} ${year}-${month}-${day} song list.json`;
-        downloadJson(importedSongList, fileName);
+        downloadJson(editor.imported, fileName);
     });
 }
 
-// Sort the current song list and wire its row actions
+// Bind shared row actions while keeping sorting exclusive to the current song list
 function bindSongListTableControls() {
-    $("#cslgSongListTable")
-        .on("click", "th", function () {
-            const sort = $(this).data("sort");
-            if (!sort) return;
-            changeTableSort(songListTableSort, sort);
-            createSongListTable();
+    bindCslRowDrag("#cslgSongListTable", false);
+    bindCslRowDrag("#cslgMergedSongListTable", true);
+    $(".cslgPlaylistTable")
+        .on("click", "button[data-sort]", function (event) {
+            const sort = this.dataset.sort;
+            changeTableSort(editor.sort, sort);
+            editor.refresh("cslgSongList");
+            event.delegateTarget.querySelector(`button[data-sort="${sort}"]`).focus({ preventScroll: true });
         })
-        .on("click", "i.fa-plus", function () {
-            const index = $(this).closest("tr").index();
-            mergedSongList = mergeCslSongs(mergedSongList, [songListView[index]]);
-            createMergedSongListTable();
+        .on("click", ".cslgMergeSongButton", function () {
+            editor.merge([editor.view[this.closest("tr").sectionRowIndex]]);
         })
-        .on("click", "i.fa-trash", function () {
-            const index = $(this).closest("tr").index();
-            songList.splice(songList.indexOf(songListView[index]), 1);
-            createSongListTable();
-            createAnswerTable();
+        .on("click", ".cslgSongLinksButton", function (event) {
+            const list = event.delegateTarget.id === "cslgMergedSongListTable" ? editor.merged : editor.view;
+            toggleCslMediaPopover(this, list[this.closest("tr").sectionRowIndex]);
         })
-        .on("mouseenter", "i.fa-plus, i.fa-trash", function () {
-            $(this).closest("tr").addClass("selected");
-        })
-        .on("mouseleave", "i.fa-plus, i.fa-trash", function () {
-            $(this).closest("tr").removeClass("selected");
+        .on("click", ".cslgRemoveSongButton", function (event) {
+            closeCslMediaPopover();
+            editor.remove(this.closest("tr"), event.delegateTarget.id === "cslgMergedSongListTable");
         });
+    $(document).on("click", event => {
+        if (!cslMediaPopoverButton || cslMediaPopoverButton.contains(event.target) || event.target.closest(".cslgMediaPopover")) return;
+        closeCslMediaPopover();
+    });
+    document.addEventListener("scroll", closeCslMediaPopover, true);
+    window.addEventListener("resize", closeCslMediaPopover);
+    document.addEventListener("keydown", event => {
+        if (event.key !== "Escape" || !cslMediaPopoverButton) return;
+        const button = cslMediaPopoverButton;
+        event.preventDefault();
+        event.stopPropagation();
+        closeCslMediaPopover();
+        button.focus({ preventScroll: true });
+    }, true);
 }
 
 // Save answer replacements and load existing entries into the editor
 function bindAnswerReplacementControls() {
-    $("#cslgAnswerButtonAdd").on("click", function () {
+    $("#cslgApplyAnswerReplacementButton").on("click", function () {
         const oldName = $("#cslgOldAnswerInput").val().trim();
         const newName = $("#cslgNewAnswerInput").val().trim();
         if (!oldName) return;
         if (newName) replacedAnswers[oldName] = newName;
         else delete replacedAnswers[oldName];
         saveSettings();
-        createAnswerTable();
+        editor.refresh("cslgAnswer");
     });
-    $("#cslgAnswerTable").on("click", "i.fa-pencil", function () {
+    $("#cslgAnswerTable").on("click", "tbody tr", function () {
         const $row = $(this).closest("tr");
         const oldName = $row.find("td.oldName").text();
         const newName = $row.find("td.newName").text();
         $("#cslgOldAnswerInput").val(oldName);
-        $("#cslgNewAnswerInput").val(newName);
+        $("#cslgNewAnswerInput").val(newName).trigger("focus");
     });
 }
 
@@ -1860,6 +1958,10 @@ function initializeSettingsControls() {
         }
         $(Object.values(idMap).join(",")).hide();
         $(idMap[val]).show();
+        if (val !== "Anisongdb") {
+            $("#cslgAnisongdbFilterOptions").stop(true, true).hide();
+            $("#cslgAnisongdbToggleFiltersButton i").removeClass("fa-caret-up").addClass("fa-caret-down");
+        }
         if (val === "Load File") $("#cslgAnisongdbQueryInput").val("");
         if (val === "Previous Game") loadPreviousGameOptions();
     });
@@ -1870,21 +1972,21 @@ function initializeSettingsControls() {
     $searchMode.val("artist");
     $("#cslgAnisongdbMaxOtherPeopleInput").val("99");
     $("#cslgAnisongdbMinGroupMembersInput").val("0");
-    $("#cslgSettingsSongs").val("20");
-    $("#cslgSettingsGuessTime").val("20");
-    $("#cslgSettingsExtraGuessTime").val("0");
-    $("#cslgSettingsStartPoint").val("0-100");
-    $("#cslgSettingsDifficulty").val("0-100");
+    $("#cslgQuizSongCountInput").val("20");
+    $("#cslgQuizGuessTimeInput").val("20");
+    $("#cslgQuizExtraGuessTimeInput").val("0");
+    $("#cslgQuizSampleRangeInput").val("0-100");
+    $("#cslgQuizDifficultyRangeInput").val("0-100");
     $("#cslgFileUploadRow").hide();
     $("#cslgPreviousGameRow").hide();
     $("#cslgFilterListRow").hide();
-    $("#cslgCSLButtonCSSInput").val(CSLButtonCSS);
-    $("#cslgResetCSSButton").on("click", () => {
+    $("#cslgLobbyButtonOffsetInput").val(CSLButtonCSS);
+    $("#cslgResetLobbyButtonOffsetButton").on("click", () => {
         CSLButtonCSS = "calc(25% - 250px)";
-        $("#cslgCSLButtonCSSInput").val(CSLButtonCSS);
+        $("#cslgLobbyButtonOffsetInput").val(CSLButtonCSS);
     });
-    $("#cslgApplyCSSButton").on("click", () => {
-        const val = $("#cslgCSLButtonCSSInput").val();
+    $("#cslgSaveLobbyButtonOffsetButton").on("click", () => {
+        const val = $("#cslgLobbyButtonOffsetInput").val();
         if (val) {
             CSLButtonCSS = val;
             saveSettings();
@@ -1894,7 +1996,7 @@ function initializeSettingsControls() {
             messageDisplayer.displayMessage("Error");
         }
     });
-    $("#cslgShowCSLMessagesCheckbox").prop("checked", showCSLMessages).on("click", () => {
+    $("#cslgShowCslMessagesCheckbox").prop("checked", showCSLMessages).on("click", () => {
         showCSLMessages = !showCSLMessages;
         saveSettings();
     });
@@ -1951,25 +2053,25 @@ function validateStart() {
     if (lobby.numberOfPlayers !== lobby.numberOfPlayersReady) {
         return messageDisplayer.displayMessage("Unable to start", "All players must be ready");
     }
-    if (!songList || !songList.length) {
+    if (!editor.songs.length) {
         return messageDisplayer.displayMessage("Unable to start", "No songs");
     }
     if (autoCompleteController.list.length === 0) {
         return messageDisplayer.displayMessage("Unable to start", "Waiting for AMQ autocomplete");
     }
-    const numSongs = Number($("#cslgSettingsSongs").val());
+    const numSongs = Number($("#cslgQuizSongCountInput").val());
     if (!Number.isInteger(numSongs) || numSongs < 1) {
         return messageDisplayer.displayMessage("Unable to start", "Invalid number of songs");
     }
-    const guessTime = Number($("#cslgSettingsGuessTime").val());
+    const guessTime = Number($("#cslgQuizGuessTimeInput").val());
     if (!Number.isInteger(guessTime) || guessTime < 1 || guessTime > 99) {
         return messageDisplayer.displayMessage("Unable to start", "Invalid guess time");
     }
-    const extraGuessTime = Number($("#cslgSettingsExtraGuessTime").val());
+    const extraGuessTime = Number($("#cslgQuizExtraGuessTimeInput").val());
     if (!Number.isInteger(extraGuessTime) || extraGuessTime < 0 || extraGuessTime > 15) {
         return messageDisplayer.displayMessage("Unable to start", "Invalid extra guess time");
     }
-    const startPointText = $("#cslgSettingsStartPoint").val().trim();
+    const startPointText = $("#cslgQuizSampleRangeInput").val().trim();
     const sampleRange = parseCslRange(startPointText, true);
     if (!sampleRange) {
         return messageDisplayer.displayMessage("Unable to start", "Song start sample must be a number or range 0-100");
@@ -1978,7 +2080,7 @@ function validateStart() {
     if (!cslValidPercentRange(startPointRange)) {
         return messageDisplayer.displayMessage("Unable to start", "Song start sample must be a number or range 0-100");
     }
-    const difficultyText = $("#cslgSettingsDifficulty").val().trim();
+    const difficultyText = $("#cslgQuizDifficultyRangeInput").val().trim();
     const selectedDifficulty = parseCslRange(difficultyText);
     if (!selectedDifficulty) {
         return messageDisplayer.displayMessage("Unable to start", "Difficulty must be a range 0-100");
@@ -1989,11 +2091,11 @@ function validateStart() {
     }
     const selected = selectCslQuizSongs(numSongs);
     if (!selected.length) return messageDisplayer.displayMessage("Unable to start", "No songs match the settings");
-    const scoreType = Number($("#cslgSettingsScoreType").val());
+    const scoreType = Number($("#cslgQuizScoringSelect").val());
     if (![quiz.SCORE_TYPE_IDS.COUNT, quiz.SCORE_TYPE_IDS.LIVES].includes(scoreType)) {
         return messageDisplayer.displayMessage("Unable to start", "Choose Count or Lives in the CSL settings");
     }
-    const lives = Number($("#cslgSettingsLives").val());
+    const lives = Number($("#cslgQuizStartingLivesInput").val());
     if (!Number.isInteger(lives) || lives < 1 || lives > 5) return messageDisplayer.displayMessage("Unable to start", "Starting lives must be between 1 and 5");
     if (lobby.settings.teamSize > 1) return messageDisplayer.displayMessage("Unable to start", "Set team size to 1 for custom song list games");
     const config = {
@@ -2028,35 +2130,61 @@ function cslValidPercentRange([low, high]) {
     return !(low < 0 || low > 100 || high < 0 || high > 100 || low > high);
 }
 
-// Filter stored playlist keys before applying the chosen playback order and length
-function selectCslQuizSongs(numSongs) {
-    const ops = $("#cslgSettingsOPCheckbox").prop("checked");
-    const eds = $("#cslgSettingsEDCheckbox").prop("checked");
-    const ins = $("#cslgSettingsINCheckbox").prop("checked");
-    const tv = $("#cslgSettingsTVCheckbox").prop("checked");
+// Preview eligibility using the same filters as Start without shuffling the list
+function updateCslQuizSummary() {
+    const requested = Number($("#cslgQuizSongCountInput").val());
+    const guess = $("#cslgQuizGuessTimeInput").val();
+    const extra = Number($("#cslgQuizExtraGuessTimeInput").val());
+    const lives = Number($("#cslgQuizStartingLivesInput").val());
+    const scoring = Number($("#cslgQuizScoringSelect").val()) === quiz.SCORE_TYPE_IDS.LIVES
+        ? lives + (lives === 1 ? " life" : " lives")
+        : "Count";
+    const range = parseCslRange($("#cslgQuizDifficultyRangeInput").val().trim());
+    const valid = range && cslValidPercentRange(range);
+    const matches = valid ? matchingCslQuizSongs(range).length : 0;
+    const total = Number.isInteger(requested) && requested > 0 ? Math.min(requested, matches) : 0;
+    const time = guess + "s" + (extra ? " + " + extra + "s" : "");
+    $("#cslgQuizSummary").text([total + (total === 1 ? " song" : " songs"), time, scoring].join(" · "));
+    $("#cslgMatchCount").text(valid
+        ? matches + " of " + editor.songs.length + " songs match" + (matches < requested ? " · Fewer than requested" : "")
+        : "Check the difficulty range");
+}
+
+// Keep eligible songs in the stored playlist order
+function matchingCslQuizSongs([low, high]) {
+    const ops = $("#cslgSettingsOpeningCheckbox").prop("checked");
+    const eds = $("#cslgSettingsEndingCheckbox").prop("checked");
+    const ins = $("#cslgSettingsInsertCheckbox").prop("checked");
+    const tv = $("#cslgSettingsTvCheckbox").prop("checked");
     const movie = $("#cslgSettingsMovieCheckbox").prop("checked");
-    const ova = $("#cslgSettingsOVACheckbox").prop("checked");
-    const ona = $("#cslgSettingsONACheckbox").prop("checked");
+    const ova = $("#cslgSettingsOvaCheckbox").prop("checked");
+    const ona = $("#cslgSettingsOnaCheckbox").prop("checked");
     const special = $("#cslgSettingsSpecialCheckbox").prop("checked");
     const other = $("#cslgSettingsOtherCheckbox").prop("checked");
     const dub = $("#cslgSettingsDubCheckbox").prop("checked");
     const rebroadcast = $("#cslgSettingsRebroadcastCheckbox").prop("checked");
     const correctGuesses = $("#cslgSettingsCorrectGuessCheckbox").prop("checked");
     const incorrectGuesses = $("#cslgSettingsIncorrectGuessCheckbox").prop("checked");
-    const songKeys = Object.keys(songList)
-        .filter((key) => songTypeFilter(songList[key], ops, eds, ins))
-        .filter((key) => animeTypeFilter(songList[key], tv, movie, ova, ona, special, other))
-        .filter((key) => difficultyFilter(songList[key], difficultyRange[0], difficultyRange[1]))
-        .filter((key) => guessTypeFilter(songList[key], correctGuesses, incorrectGuesses))
-        .filter((key) => broadcastTypeFilter(songList[key], dub, rebroadcast));
-    if (songOrderType === "random") shuffleArray(songKeys);
-    else if (songOrderType === "descending") songKeys.reverse();
-    return songKeys.slice(0, numSongs).map(key => songList[key]);
+    return editor.songs.filter(song => songTypeFilter(song, ops, eds, ins)
+        && animeTypeFilter(song, tv, movie, ova, ona, special, other)
+        && difficultyFilter(song, low, high)
+        && guessTypeFilter(song, correctGuesses, incorrectGuesses)
+        && broadcastTypeFilter(song, dub, rebroadcast));
+}
+
+// Apply the chosen playback order only when starting a quiz
+function selectCslQuizSongs(numSongs) {
+    const songs = matchingCslQuizSongs(difficultyRange);
+    if (songOrderType === "random") shuffleArray(songs);
+    else if (songOrderType === "descending") songs.reverse();
+    return songs.slice(0, numSongs);
 }
 
 // Snapshot accepted titles and media sampling before the editable list can change
 function createCslQuizSong(song) {
     const snapshot = cslClone(song);
+    const titles = cslSharedTitles.get(song);
+    if (titles) snapshot.altAnimeNamesAnswers = [...titles].filter(title => !song.altAnimeNames.includes(title));
     const answers = [
         ...snapshot.altAnimeNames,
         ...snapshot.altAnimeNamesAnswers,
@@ -2175,15 +2303,15 @@ function anisongdbDataSearch() {
     const mode = $("#cslgAnisongdbModeSelect").val();
     const query = $("#cslgAnisongdbQueryInput").val();
     const options = {
-        partial: $("#cslgAnisongdbPartialCheckbox").prop("checked"),
+        partial: $("#cslgAnisongdbPartialMatchCheckbox").prop("checked"),
         matchCase: $("#cslgAnisongdbMatchCaseCheckbox").prop("checked"),
         ignoreDuplicates: $("#cslgAnisongdbIgnoreDuplicatesCheckbox").prop("checked"),
         maxOtherPeople: parseInt($("#cslgAnisongdbMaxOtherPeopleInput").val()),
         minGroupMembers: parseInt($("#cslgAnisongdbMinGroupMembersInput").val()),
         arrangement: $("#cslgAnisongdbArrangementCheckbox").prop("checked"),
-        ops: $("#cslgAnisongdbOPCheckbox").prop("checked"),
-        eds: $("#cslgAnisongdbEDCheckbox").prop("checked"),
-        ins: $("#cslgAnisongdbINCheckbox").prop("checked"),
+        ops: $("#cslgAnisongdbOpeningCheckbox").prop("checked"),
+        eds: $("#cslgAnisongdbEndingCheckbox").prop("checked"),
+        ins: $("#cslgAnisongdbInsertCheckbox").prop("checked"),
         normal: $("#cslgAnisongdbNormalCheckbox").prop("checked"),
         dub: $("#cslgAnisongdbDubCheckbox").prop("checked"),
         rebroadcast: $("#cslgAnisongdbRebroadcastCheckbox").prop("checked"),
@@ -2199,28 +2327,25 @@ function anisongdbDataSearch() {
 
 // Replace the editor list only if this search is still the latest operation
 async function getAnisongdbData(mode, query, options) {
-    const requestId = cancelSongSearch();
+    const requestId = editor.cancelSearch();
     const controller = new AbortController();
-    searchController = controller;
+    editor.search = controller;
     $("#cslgSongListCount").text("Loading...");
-    $("#cslgSongListTable tbody").empty();
+
     try {
         const filters = buildAnisongdbFilters(options);
         const request = buildAnisongdbRequest(mode, query, { ...options, filters });
         const results = await fetchAnisongdb(request, controller.signal);
-        if (requestId !== searchRequest) return;
+        if (requestId !== editor.request) return;
         handleData(results);
-        changeTableSort(songListTableSort);
-        createSongListTable();
-        createAnswerTable();
     }
     catch (error) {
-        if (requestId !== searchRequest) return;
-        createSongListTable();
+        if (requestId !== editor.request) return;
+        editor.updateCounts();
         $("#cslgSongListWarning").text(error.message);
     }
     finally {
-        if (searchController === controller) searchController = undefined;
+        if (editor.search === controller) editor.search = undefined;
     }
 }
 
@@ -2351,23 +2476,14 @@ async function fetchCslJson(url, options = {}) {
 function handleData(data) {
     const result = normalizeCslSongs(data);
     if (!result.songs.length && result.warnings.length) throw new Error(result.warnings.join("; "));
-    cancelSongSearch();
-    songList = result.songs;
-    $("#cslgSongListWarning").text(result.warnings.join("; "));
-}
-
-// Prevent an older remote search from overwriting a newer editor operation
-function cancelSongSearch() {
-    searchController?.abort();
-    searchController = undefined;
-    return ++searchRequest;
+    editor.replaceSongs(result.songs, { resetSort: true, normalized: true, warning: result.warnings.join("; ") });
 }
 
 // Song tables and editor filtering
 
 // Sort only the display copy so playback continues using the stored list order
 function sortCslSongListView(view, language) {
-    const { column, ascending } = songListTableSort;
+    const { column, ascending } = editor.sort;
     if (!column) return;
 
     if (column === "vintage") {
@@ -2381,10 +2497,7 @@ function sortCslSongListView(view, language) {
     const songKeys = {
         artist: "songArtist",
         difficulty: "songDifficulty",
-        anime: language,
-        mp3: "audio",
-        "480": "video480",
-        "720": "video720"
+        anime: language
     };
     const key = songKeys[column] ?? column;
     const getValue = column === "songType" ? song => song : song => song[key];
@@ -2392,145 +2505,237 @@ function sortCslSongListView(view, language) {
     view.sort((first, second) => compareSortValues(getValue(first), getValue(second), ascending, compare));
 }
 
-// Create song list table
-function createSongListTable() {
-    $("#cslgSongListCount").text("Songs: " + songList.length);
-    $("#cslgMergeCurrentCount").text(`Current song list: ${songList.length} song${songList.length === 1 ? "" : "s"}`);
-    const language = options.useRomajiNames ? "animeRomajiName" : "animeEnglishName";
-    const $thead = $("#cslgSongListTable thead").empty();
-    const $tbody = $("#cslgSongListTable tbody").empty();
-    const view = [...songList];
-    sortCslSongListView(view, language);
-    songListView = view;
-    if (songListTableView === 0) {
-        $thead.append($("<tr>")
-            .append($("<th>", { class: "number", text: "#" }))
-            .append($("<th>", { class: "song clickAble", text: "Song", "data-sort": "songName" }))
-            .append($("<th>", { class: "artist clickAble", text: "Artist", "data-sort": "artist" }))
-            .append($("<th>", { class: "difficulty clickAble", text: "Dif", "data-sort": "difficulty" }))
-            .append($("<th>", { class: "action" }))
-        );
-        view.forEach((song, i) => {
-            $tbody.append($("<tr>")
-                .append($("<td>", { class: "number", text: i + 1 }))
-                .append($("<td>", { class: "song", text: song.songName }))
-                .append($("<td>", { class: "artist", text: song.songArtist }))
-                .append($("<td>", { class: "difficulty", text: Number.isFinite(song.songDifficulty) ? Math.floor(song.songDifficulty) : "" }))
-                .append($("<td>", { class: "action" })
-                    .append(`<i class="fa fa-plus clickAble" aria-hidden="true"></i>`)
-                    .append(`<i class="fa fa-trash clickAble" aria-hidden="true"></i>`)
-                )
-            );
-        });
-    }
-    else if (songListTableView === 1) {
-        $thead.append($("<tr>")
-            .append($("<th>", { class: "number", text: "#" }))
-            .append($("<th>", { class: "anime clickAble", text: "Anime", "data-sort": "anime" }))
-            .append($("<th>", { class: "songType clickAble", text: "Type", "data-sort": "songType" }))
-            .append($("<th>", { class: "vintage clickAble", text: "Vintage", "data-sort": "vintage" }))
-            .append($("<th>", { class: "action" }))
-        );
-        view.forEach((song, i) => {
-            $tbody.append($("<tr>")
-                .append($("<td>", { class: "number", text: i + 1 }))
-                .append($("<td>", { class: "anime", text: song[language] }))
-                .append($("<td>", { class: "songType", text: formatSongType(song.songType, song.songTypeNumber) }))
-                .append($("<td>", { class: "vintage", text: song.animeVintage }))
-                .append($("<td>", { class: "action" })
-                    .append(`<i class="fa fa-plus clickAble" aria-hidden="true"></i>`)
-                    .append(`<i class="fa fa-trash clickAble" aria-hidden="true"></i>`)
-                )
-            );
-        });
-    }
-    else if (songListTableView === 2) {
-        $thead.append($("<tr>")
-            .append($("<th>", { class: "number", text: "#" }))
-            .append($("<th>", { class: "link clickAble", text: "MP3", "data-sort": "mp3" }))
-            .append($("<th>", { class: "link clickAble", text: "480", "data-sort": "480" }))
-            .append($("<th>", { class: "link clickAble", text: "720", "data-sort": "720" }))
-            .append($("<th>", { class: "action" }))
-        );
-        view.forEach((song, i) => {
-            $tbody.append($("<tr>")
-                .append($("<td>", { class: "number", text: i + 1 }))
-                .append($("<td>", { class: "link" })
-                    .append(createLinkElement(song.audio)))
-                .append($("<td>", { class: "link" })
-                    .append(createLinkElement(song.video480)))
-                .append($("<td>", { class: "link" })
-                    .append(createLinkElement(song.video720)))
-                .append($("<td>", { class: "action" })
-                    .append(`<i class="fa fa-plus clickAble" aria-hidden="true"></i>`)
-                    .append(`<i class="fa fa-trash clickAble" aria-hidden="true"></i>`)
-                )
-            );
-        });
-    }
+// Append a text cell without parsing imported content as markup
+function cslTableCell(row, className, text = "") {
+    const cell = row.insertCell();
+    cell.className = className;
+    cell.textContent = text ?? "";
+    return cell;
 }
 
-// Create merged song list table
-function createMergedSongListTable() {
-    $("#cslgMergedSongListCount").text("Merged: " + mergedSongList.length);
-    $("#cslgMergeTotalCount").text(`Merged song list: ${mergedSongList.length} song${mergedSongList.length === 1 ? "" : "s"}`);
-    const $tbody = $("#cslgMergedSongListTable tbody").empty();
+// Build the action buttons once per table, then clone them for each row
+function cslTableActions(...icons) {
+    const cell = document.createElement("td");
+    cell.className = "action";
+    for (const icon of icons) {
+        const button = document.createElement("i");
+        button.className = "fa fa-" + icon + " clickAble";
+        button.setAttribute("aria-hidden", "true");
+        cell.append(button);
+    }
+    return cell;
+}
+
+// Keep the drag handle inside the number column on both tables
+function addCslRowNumber(row, index) {
+    const cell = cslTableCell(row, "number");
+    const grip = document.createElement("button");
+    grip.type = "button";
+    grip.className = "btn btn-link btn-xs cslgGrip";
+    grip.title = "Drag to reorder or use the up and down arrow keys";
+    grip.innerHTML = `<i class="fa fa-bars" aria-hidden="true"></i>`;
+    cell.append(grip, document.createTextNode(index + 1));
+}
+
+// Render a sort control and indicate the current sort direction
+function createCslSortButton(label, sort) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-link cslgSortButton";
+    button.dataset.sort = sort;
+    button.textContent = label;
+    if (editor.sort.column === sort) {
+        const caret = document.createElement("i");
+        caret.className = "fa cslgSortCaret " + (editor.sort.ascending ? "fa-caret-up" : "fa-caret-down");
+        caret.setAttribute("aria-hidden", "true");
+        button.append(caret);
+    }
+    return button;
+}
+
+// Group metadata headings by cell and keep the merged list in playback order
+function createCslPlaylistHeader(merged) {
+    const columns = [
+        ["number", "#"],
+        ["song", "Song", "songName", [["Artist", "artist"]]],
+        ["anime", "Anime", "anime", [["Type", "songType"], ["Vintage", "vintage"]]],
+        ["difficulty", "Dif", "difficulty"],
+        ["action", ""]
+    ];
+    const header = document.createElement("tr");
+    for (const [className, label, sort, details] of columns) {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        cell.className = className;
+        cell.append(sort && !merged ? createCslSortButton(label, sort) : label);
+        if (details) {
+            const detail = document.createElement("div");
+            detail.className = "cslgTableDetail cslgSortDetails";
+            for (const [name, key] of details) {
+                if (merged) {
+                    const text = document.createElement("span");
+                    text.textContent = name;
+                    detail.append(text);
+                }
+                else detail.append(createCslSortButton(name, key));
+            }
+            cell.append(detail);
+        }
+        header.append(cell);
+    }
+    return header;
+}
+
+// Create the playlist actions once per table so rows can clone them
+function createCslPlaylistActions(merged) {
+    const actions = document.createElement("td");
+    actions.className = "action";
+    const controls = document.createElement("div");
+    controls.className = "cslgRowActions";
+    const buttons = [
+        ["music", "Song links", "cslgSongLinksButton"],
+        ["trash", "Remove song", "cslgRemoveSongButton"]
+    ];
+    if (!merged) buttons.unshift(["plus", "Add to merged", "cslgMergeSongButton"]);
+    for (const [iconName, title, className] of buttons) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "btn btn-link btn-xs " + className;
+        button.title = title;
+        const icon = document.createElement("i");
+        icon.className = "fa fa-" + iconName;
+        icon.setAttribute("aria-hidden", "true");
+        button.append(icon);
+        controls.append(button);
+    }
+    actions.append(controls);
+    return actions;
+}
+
+// Stack the secondary metadata under the main label without parsing either as HTML
+function appendCslTableDetail(cell, text) {
+    if (!text) return;
+    const detail = document.createElement("div");
+    detail.className = "cslgTableDetail";
+    detail.textContent = text;
+    cell.append(detail);
+}
+
+// Use the same combined view for both playlists and keep a sorted display copy only for the current list
+function createSongListTable(merged) {
+    closeCslMediaPopover();
     const language = options.useRomajiNames ? "animeRomajiName" : "animeEnglishName";
-    mergedSongList.forEach((song, i) => {
-        $tbody.append($("<tr>")
-            .append($("<td>", { class: "number", text: i + 1 }))
-            .append($("<td>", { class: "anime", text: song[language] }))
-            .append($("<td>", { class: "songType", text: formatSongType(song.songType, song.songTypeNumber) }))
-            .append($("<td>", { class: "action" })
-                .append(`<i class="fa fa-chevron-up clickAble" aria-hidden="true"></i>`)
-                .append(`<i class="fa fa-chevron-down clickAble" aria-hidden="true"></i>`)
-                .append(`<i class="fa fa-trash clickAble" aria-hidden="true"></i>`)
-            )
-        );
+    if (!merged) {
+        editor.view = [...editor.songs];
+        sortCslSongListView(editor.view, language);
+    }
+    const songs = merged ? editor.merged : editor.view;
+    const actions = createCslPlaylistActions(merged);
+    const rows = document.createDocumentFragment();
+    songs.forEach((song, index) => {
+        const row = document.createElement("tr");
+        addCslRowNumber(row, index);
+        appendCslTableDetail(cslTableCell(row, "song", song.songName), song.songArtist);
+        const songType = formatSongType(song.songType, song.songTypeNumber);
+        const animeDetail = [songType, song.animeVintage].filter(Boolean).join(" · ");
+        appendCslTableDetail(cslTableCell(row, "anime", song[language]), animeDetail);
+        cslTableCell(row, "difficulty", Number.isFinite(song.songDifficulty) ? Math.floor(song.songDifficulty) : "");
+        row.append(actions.cloneNode(true));
+        rows.append(row);
     });
+    const table = document.querySelector(merged ? "#cslgMergedSongListTable" : "#cslgSongListTable");
+    table.tHead.replaceChildren(createCslPlaylistHeader(merged));
+    table.tBodies[0].replaceChildren(rows);
 }
 
 // Create answer table
 function createAnswerTable() {
-    const $tbody = $("#cslgAnswerTable tbody").empty();
-    if (songList.length === 0) {
-        $("#cslgAnswerText").text("No list loaded");
+    const body = document.querySelector("#cslgAnswerTable tbody");
+    body.replaceChildren();
+    $("#cslgAnswerProgress").hide();
+    if (editor.songs.length === 0) {
+        $("#cslgAnswerStatus").text("No list loaded");
         return;
     }
     const { lowerNameSet } = getAnimeAutocompleteIndex();
     if (lowerNameSet.size === 0) {
-        $("#cslgAnswerText").text("Waiting for AMQ autocomplete");
+        $("#cslgAnswerStatus").text("Waiting for AMQ autocomplete");
         return;
     }
     const animeList = new Set();
     const missingAnimeList = [];
-    for (const song of songList) {
+    for (const song of editor.songs) {
         const answers = [song.animeEnglishName, song.animeRomajiName].concat(song.altAnimeNames, song.altAnimeNamesAnswers);
-        answers.forEach(x => animeList.add(x));
+        for (const answer of answers) if (answer) animeList.add(answer);
     }
     for (const anime of animeList) {
         if (!lowerNameSet.has(anime.toLowerCase())) {
             missingAnimeList.push(anime);
         }
     }
-    missingAnimeList.sort((a, b) => a.localeCompare(b));
-    $("#cslgAnswerText").text(`Found ${missingAnimeList.length} anime missing from AMQ's autocomplete`);
+    const resolved = title => lowerNameSet.has((replacedAnswers[title] || "").toLowerCase());
+    missingAnimeList.sort((a, b) => Number(resolved(a)) - Number(resolved(b)) || a.localeCompare(b));
+    const total = missingAnimeList.length;
+    const fixed = missingAnimeList.filter(resolved).length;
+    $("#cslgAnswerStatus").text(total ? (total - fixed) + " of " + total + " unresolved" : "All titles found in AMQ");
+    if (total) $("#cslgAnswerProgress").show().find(".progress-bar").css("width", fixed / total * 100 + "%");
+    const rows = document.createDocumentFragment();
+    const edit = cslTableActions("pencil");
+    edit.className = "edit";
     for (const anime of missingAnimeList) {
-        $tbody.append($("<tr>")
-            .append($("<td>", { class: "oldName", text: anime }))
-            .append($("<td>", { class: "newName", text: replacedAnswers[anime] || "" }))
-            .append($("<td>", { class: "edit" })
-                .append(`<i class="fa fa-pencil clickAble" aria-hidden="true"></i>`))
-        );
+        const row = document.createElement("tr");
+        cslTableCell(row, "oldName", anime);
+        cslTableCell(row, "newName", replacedAnswers[anime]);
+        if (resolved(anime)) row.classList.add("cslgResolved");
+        row.append(edit.cloneNode(true));
+        rows.append(row);
     }
+    body.append(rows);
 }
 
-// Resolve table links using the same media-host policy as quiz playback
-function createLinkElement(link) {
-    if (!link) return "";
-    const $a = $("<a>", { target: "_blank", href: resolveCslMediaUrl(link) });
-    $a.text(link.includes("animemusicquiz") || link.includes("catbox") ? link.split("/").at(-1) : link);
-    return $a;
+// Open one popover at a time and resolve links just as quiz playback does
+function toggleCslMediaPopover(button, song) {
+    const wasOpen = button === cslMediaPopoverButton;
+    closeCslMediaPopover();
+    if (wasOpen) return;
+
+    const content = document.createElement("div");
+    content.className = "cslgMediaLinks";
+    for (const [format, link] of [["MP3", song.audio], ["480p", song.video480], ["720p", song.video720]]) {
+        const url = resolveCslMediaUrl(link);
+        if (!url) continue;
+        const parsed = new URL(url);
+        const label = document.createElement("strong");
+        label.textContent = format;
+        const anchor = document.createElement("a");
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+        anchor.href = url;
+        anchor.textContent = parsed.pathname.split("/").at(-1) || parsed.hostname;
+        anchor.title = url;
+        content.append(label, anchor);
+    }
+    if (!content.childElementCount) content.textContent = "No media links available.";
+
+    cslMediaPopoverButton = button;
+    $(button).popover({
+        trigger: "manual",
+        placement: "auto left",
+        container: "#cslgSettingsModal",
+        animation: false,
+        html: true,
+        content,
+        template: `<div class="popover cslgMediaPopover"><div class="arrow"></div><div class="popover-content"></div></div>`
+    }).popover("show");
+}
+
+// Dispose of the overlay before its row moves or is replaced
+function closeCslMediaPopover() {
+    if (!cslMediaPopoverButton) return;
+    const button = cslMediaPopoverButton;
+    cslMediaPopoverButton = undefined;
+    $(button).popover("destroy");
+    button.title = button.dataset.originalTitle;
 }
 
 // Select a column, toggle its direction, or reset the sort
@@ -2583,21 +2788,18 @@ function compareSongTypes(first, second) {
 
 // Apply one editor filter while keeping invalid input from changing the list
 function filterSongList() {
-    cancelSongSearch();
     const keep = $("#cslgFilterModeSelect").val() === "Keep";
     const key = $("#cslgFilterKeySelect").val();
     const text = $("#cslgFilterListInput").val();
-    const caseSensitive = $("#cslgFilterListCaseCheckbox").prop("checked");
+    const caseSensitive = $("#cslgFilterListMatchCaseCheckbox").prop("checked");
     const matches = createCslSongFilter(key, text, caseSensitive);
     if (matches === null) return;
     if (matches) {
-        songList = songList.filter(song => {
+        editor.replaceSongs(editor.songs.filter(song => {
             const match = matches(song);
             return keep ? match : !match;
-        });
+        }));
     }
-    createSongListTable();
-    createAnswerTable();
 }
 
 // Return a predicate, null for invalid input, or undefined for an unknown field
@@ -2671,11 +2873,14 @@ function createCslSongFilter(key, text, caseSensitive) {
 
 // Select a tab and show its matching section
 function switchTab(tabKey) {
+    closeCslMediaPopover();
     const $tabRoot = $("#cslgSettingsModal");
     $tabRoot.find(".tab").removeClass("selected");
     $tabRoot.find(".tabSection").hide();
     $tabRoot.find(`.tab[data-tab="${tabKey}"]`).addClass("selected");
     $tabRoot.find(`.tabSection[data-tab="${tabKey}"]`).show();
+    editor.tab = tabKey;
+    editor.refresh();
 }
 
 // === Media and AMQ song metadata ===
@@ -2787,7 +2992,7 @@ async function getMalIdsFromMyanimelist(username) {
     if ($("#cslgListImportCompletedCheckbox").prop("checked")) {
         statuses.push("completed");
     }
-    if ($("#cslgListImportHoldCheckbox").prop("checked")) {
+    if ($("#cslgListImportOnHoldCheckbox").prop("checked")) {
         statuses.push("on_hold");
     }
     if ($("#cslgListImportDroppedCheckbox").prop("checked")) {
@@ -2798,7 +3003,7 @@ async function getMalIdsFromMyanimelist(username) {
     }
     if (!statuses.length) throw new Error("Select at least one list status");
     for (const status of statuses) {
-        $("#cslgListImportText").text(`Retrieving Myanimelist: ${status}`);
+        $("#cslgListImportStatus").text(`Retrieving Myanimelist: ${status}`);
         let nextPage = `https://api.myanimelist.net/v2/users/${username}/animelist?offset=0&limit=1000&nsfw=true&status=${status}`;
         while (nextPage) {
             const result = await fetchCslMalPage(nextPage);
@@ -2845,7 +3050,7 @@ async function getMalIdsFromAnilist(username) {
     if ($("#cslgListImportCompletedCheckbox").prop("checked")) {
         statuses.push("COMPLETED");
     }
-    if ($("#cslgListImportHoldCheckbox").prop("checked")) {
+    if ($("#cslgListImportOnHoldCheckbox").prop("checked")) {
         statuses.push("PAUSED");
     }
     if ($("#cslgListImportDroppedCheckbox").prop("checked")) {
@@ -2857,10 +3062,10 @@ async function getMalIdsFromAnilist(username) {
     if (!statuses.length) throw new Error("Select at least one list status");
     while (hasNextPage) {
         if (pageNumber % 29 === 0) {
-            $("#cslgListImportText").text(`Large list: pausing 1 minute to avoid rate limit`);
+            $("#cslgListImportStatus").text(`Large list: pausing 1 minute to avoid rate limit`);
             await new Promise(r => setTimeout(r, 60000));
         }
-        $("#cslgListImportText").text(`Retrieving Anilist: page ${pageNumber}`);
+        $("#cslgListImportStatus").text(`Retrieving Anilist: page ${pageNumber}`);
         const data = await getAnilistData(username, statuses, pageNumber);
         if (data) {
             for (const item of data.mediaList) {
@@ -2876,7 +3081,7 @@ async function getMalIdsFromAnilist(username) {
             }
         }
         else {
-            $("#cslgListImportText").text("Anilist API Error");
+            $("#cslgListImportStatus").text("Anilist API Error");
             hasNextPage = false;
         }
     }
@@ -2907,34 +3112,34 @@ async function getSongListFromMalIds(malIds) {
         const segment = ids.slice(index, index + 500);
         const json = await fetchAnisongdb({ endpoint: "mal_ids_request", body: { mal_ids: segment } });
         songs.push(...json);
-        $("#cslgListImportText").text(`Anime: ${Math.min(index + 500, ids.length)} / ${ids.length} | Songs: ${songs.length}`);
+        $("#cslgListImportStatus").text(`Anime: ${Math.min(index + 500, ids.length)} / ${ids.length} | Songs: ${songs.length}`);
     }
     return songs;
 }
 
 // Release the import lock after success, failure, timeout, or malformed API data
 async function startImport() {
-    if (importRunning) return;
-    const source = $("#cslgListImportSelect").val();
+    if (editor.importRunning) return;
+    const source = $("#cslgListImportSourceSelect").val();
     const username = $("#cslgListImportUsernameInput").val().trim();
-    if (!username) return $("#cslgListImportText").text("Input a username");
-    if (source === "myanimelist" && !malClientId) return $("#cslgListImportText").text("Missing MAL Client ID");
-    importRunning = true;
+    if (!username) return $("#cslgListImportStatus").text("Input a username");
+    if (source === "myanimelist" && !malClientId) return $("#cslgListImportStatus").text("Enter your MAL client ID in the Info tab");
+    editor.importRunning = true;
     $("#cslgListImportStartButton").addClass("disabled");
     $("#cslgListImportActionContainer").hide();
     try {
         const ids = source === "myanimelist" ? await getMalIdsFromMyanimelist(username) : await getMalIdsFromAnilist(username);
-        importedSongList = await getSongListFromMalIds(ids);
-        $("#cslgListImportText").text(`Imported ${ids.length} anime | Songs: ${importedSongList.length}`);
-        if (importedSongList.length) $("#cslgListImportActionContainer").show();
+        editor.imported = await getSongListFromMalIds(ids);
+        $("#cslgListImportStatus").text(`${username} · ${ids.length} anime · ${editor.imported.length} songs`);
+        if (editor.imported.length) $("#cslgListImportActionContainer").show();
     }
     catch (error) {
-        $("#cslgListImportText").text(error.message);
+        $("#cslgListImportStatus").text(error.message);
         console.error("CSL import failed", error);
     }
     finally {
         $("#cslgListImportStartButton").removeClass("disabled");
-        importRunning = false;
+        editor.importRunning = false;
     }
 }
 
@@ -3015,7 +3220,14 @@ function saveSettings() {
 // Apply styles
 function applyStyles() {
     let css = /*css*/ `
+        #cslgSettingsModal .tabContainer {
+            display: flex;
+            flex-wrap: wrap;
+            height: auto;
+            min-width: 0;
+        }
         #cslgSettingsModal .tabContainer > button.tab {
+            height: 27px;
             background: transparent;
             border: 0;
             padding-left: 0;
@@ -3032,54 +3244,131 @@ function applyStyles() {
             width: 80px;
         }
         #cslgSettingsModal .modal-dialog {
-            width: 680px;
+            width: 800px;
             max-width: calc(100% - 20px);
             margin-left: auto;
             margin-right: auto;
         }
+        #cslgSettingsModal .modal-content {
+            display: flex;
+            flex-direction: column;
+            max-height: calc(100vh - 60px);
+        }
+        #cslgSettingsModal .modal-header, #cslgSettingsModal .modal-footer {
+            flex: none;
+        }
         #cslgSettingsModal .modal-header {
             padding: 3px 0 0;
         }
+        #cslgSettingsModal .modal-header .close {
+            margin-right: 16px;
+        }
+        #cslgSettingsModal .modal-body, #cslgSettingsModal .modal-footer {
+            padding: 12px 16px;
+        }
         #cslgSettingsModal .modal-body {
             overflow-y: auto;
-            max-height: calc(100vh - 150px);
+        }
+        #cslgSettingsModal :is(.tabSection, .cslgStack) {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+        }
+        #cslgSettingsModal .tabSection {
+            gap: 12px;
+        }
+        #cslgSettingsModal .cslgStack {
+            gap: 6px;
+        }
+        #cslgMergeContainer > .cslgStack {
+            gap: 8px;
+        }
+        #cslgSettingsModal :is(.tabSection, .cslgStack) > :is(h4, p, .progress) {
+            margin: 0;
         }
         #cslgInfoTab {
             width: 45px;
-            margin-right: -10px;
-            padding-right: 8px;
-            float: right;
+            margin-left: auto;
+            margin-right: -7px;
         }
-        #cslgSettingsModal .cslgToolbar, #cslgSettingsModal .cslgFields {
+        #cslgInfoContainer .cslgVersion {
+            font-size: 14px;
+            opacity: .8;
+        }
+        #cslgInfoContainer .cslgActionRow .cslgActions {
+            column-gap: 16px;
+        }
+        #cslgInfoContainer .cslgPreferences {
+            justify-content: space-between;
+        }
+        #cslgInfoContainer .cslgLobbyChecks {
+            display: grid;
+            grid-template-columns: max-content minmax(0, 1fr);
+            align-items: center;
+            gap: 6px 16px;
+        }
+        #cslgInfoContainer .cslgField {
+            flex: none;
+            max-width: 100%;
+        }
+        #cslgMalClientIdInput {
+            width: 340px;
+            max-width: 100%;
+        }
+        #cslgLobbyButtonOffsetInput {
+            width: 220px;
+            max-width: 100%;
+        }
+        #cslgSettingsModal .cslgToolbar {
             display: flex;
             flex-wrap: wrap;
             align-items: flex-end;
-            gap: 12px;
+            gap: 6px 12px;
             min-width: 0;
         }
-        #cslgSettingsModal .cslgActions, #cslgSettingsModal .cslgCheckGroup {
+        #cslgSettingsModal :is(.cslgActions, .cslgActionRow, .cslgCheckGroup, .modal-footer) {
             display: flex;
             flex-wrap: wrap;
             align-items: center;
-            gap: 8px 16px;
+            gap: 6px 8px;
             min-width: 0;
         }
-        #cslgSettingsModal .cslgActions {
-            gap: 8px;
+        #cslgSettingsModal .cslgCheckGroup {
+            column-gap: 16px;
         }
-        #cslgSettingsModal .cslgCSSSetting {
-            display: grid;
-            gap: 10px;
-        }
-        #cslgSettingsModal .cslgCSSSetting .cslgToolbar {
-            align-items: center;
-        }
-        #cslgSettingsModal .cslgCSSSetting label {
+        #cslgSettingsModal .cslgActionRow h4 {
             margin: 0;
-            font-weight: normal;
         }
-        #cslgSongListContainer .cslgToolbar, #cslgSongListContainer .cslgFields, #cslgSongListContainer .cslgToolbar .cslgActions {
-            gap: 10px;
+        #cslgSettingsModal .cslgPush {
+            margin-left: auto;
+        }
+        #cslgSettingsModal .modal-footer {
+            justify-content: flex-end;
+        }
+        #cslgSettingsModal .modal-footer::before, #cslgSettingsModal .modal-footer::after {
+            content: none;
+        }
+        #cslgQuizSummary {
+            margin-right: auto;
+            text-align: left;
+        }
+        #cslgMatchCount {
+            opacity: .8;
+        }
+        #cslgAnswerProgress {
+            height: 5px;
+        }
+        #cslgAnswerTable tbody tr {
+            cursor: pointer;
+        }
+        #cslgAnswerTable .cslgResolved .newName {
+            color: var(--successColor, #5cb85c);
+        }
+        #cslgAnswerTable tbody tr:hover {
+            color: var(--accentColorContrast, #4497ea);
+        }
+        #cslgMergeBadge {
+            font-size: .85em;
+            opacity: .8;
         }
         #cslgSettingsModal .cslgField {
             display: flex;
@@ -3089,10 +3378,6 @@ function applyStyles() {
             min-width: 0;
             margin: 0;
             font-weight: normal;
-        }
-        #cslgSettingsModal .cslgGrow {
-            flex: 2 1 180px;
-            min-width: 0;
         }
         #cslgSettingsModal .cslgField > span {
             font-size: 12px;
@@ -3117,78 +3402,91 @@ function applyStyles() {
         }
         #cslgSettingsModal .cslgFormRow {
             display: grid;
-            grid-template-columns: 112px minmax(0, 1fr);
+            grid-template-columns: 126px minmax(0, 1fr);
             align-items: center;
-            gap: 16px;
-            padding: 12px 0;
+            gap: 6px 16px;
+            padding-block: 6px;
+        }
+        #cslgSettingsModal .cslgFormRow:first-child {
+            padding-block-start: 0;
+        }
+        #cslgSettingsModal .cslgFormRow:last-child {
+            padding-block-end: 0;
         }
         #cslgSettingsModal .cslgFormRow + .cslgFormRow {
             border-top: 1px solid rgba(255, 255, 255, 0.12);
         }
-        #cslgSettingsModal .cslgQuizFields .cslgField {
-            flex-basis: 78px;
-        }
-        #cslgSettingsModal .cslgBlock {
-            margin-top: 18px;
-        }
-        #cslgSettingsModal .cslgSectionHeading {
-            margin: 0 0 12px;
-        }
-        #cslgSettingsModal .cslgSectionHeading.cslgBlock {
-            margin-top: 22px;
+        #cslgSettingsModal .cslgStatus:empty {
+            display: none;
         }
         #cslgSettingsModal .cslgStatus {
-            margin: 10px 0;
             font-size: 14px;
             overflow-wrap: anywhere;
         }
         #cslgSongListTopRow {
             display: flex;
-            flex-wrap: nowrap;
-            align-items: center;
-            gap: 10px;
-            margin: 2px 0 5px 0;
-        }
-        #cslgSongListTopRow .cslgModeField {
-            flex: 0 0 150px;
-        }
-        #cslgSongListTopRow .cslgActions {
-            flex: none;
-            flex-wrap: nowrap;
+            align-items: flex-start;
+            flex-wrap: wrap;
             gap: 6px;
         }
-        #cslgSongListTopRow .cslgActions .btn {
-            display: inline-flex;
+        #cslgSongListTopRow .cslgToolbar {
             align-items: center;
-            justify-content: center;
-            width: 34px;
-            height: 34px;
-            padding: 0;
+            column-gap: 6px;
         }
-        #cslgSongListTopRow .cslgActions .fa {
-            font-size: 20px;
+        #cslgSongListTopRow .cslgModeField {
+            flex: 0 1 140px;
         }
-        #cslgSongListTopRow .cslgCounts {
+        #cslgSourceControls {
             display: flex;
-            gap: 12px;
+            flex-direction: column;
+            align-self: stretch;
+            flex: 1 1 440px;
             min-width: 0;
-            margin-left: auto;
-            font-size: 16px;
-            font-variant-numeric: tabular-nums;
         }
-        #cslgSongListTopRow .cslgCounts span {
-            white-space: nowrap;
+        #cslgSongListTopRow .cslgToolbar > :is(button, .cslgCheckbox, #cslgAnisongdbModeSelect, #cslgFilterModeSelect, #cslgFilterKeySelect) {
+            flex: none;
         }
-        #cslgAnisongdbSearchRow .cslgSearchModeField {
-            flex: 0 0 150px;
+        #cslgAnisongdbModeSelect {
+            width: 120px;
         }
-        #cslgAnisongdbFilterOptions {
-            margin-top: 8px;
+        #cslgFilterListRow > select {
+            width: auto;
+        }
+        #cslgSongListTopRow :is(#cslgAnisongdbQueryInput, #cslgPreviousGameSelect, #cslgFilterListInput) {
+            flex: 1 1 85px;
+            min-width: 0;
+            width: auto;
+        }
+        #cslgSettingsModal .cslgGrip {
+            cursor: grab;
+            touch-action: none;
+            color: inherit;
+            opacity: .55;
+            padding: 3px 5px;
+            margin-right: 2px;
+        }
+        #cslgSettingsModal .cslgGrip:hover, #cslgSettingsModal .cslgGrip:focus {
+            opacity: 1;
+        }
+        #cslgSettingsModal .cslgReordering {
+            cursor: grabbing;
+            user-select: none;
+        }
+        #cslgSettingsModal .cslgDragging {
+            opacity: .5;
+        }
+        #cslgSettingsModal .cslgDropBefore td {
+            box-shadow: inset 0 2px var(--accentColorContrast, #4497ea);
+        }
+        #cslgSettingsModal .cslgDropAfter td {
+            box-shadow: inset 0 -2px var(--accentColorContrast, #4497ea);
+        }
+        #cslgSettingsModal .cslgReordering .cslgGrip {
+            cursor: grabbing;
         }
         #cslgAnisongdbFilterOptions .cslgFormRow {
             grid-template-columns: 84px minmax(0, 1fr);
-            gap: 10px;
-            padding: 6px 0;
+            column-gap: 10px;
         }
         #cslgAnisongdbFilterOptions .cslgCheckGroup {
             gap: 4px 12px;
@@ -3210,25 +3508,14 @@ function applyStyles() {
         #cslgAnisongdbFilterOptions .cslgLimitField input {
             width: 54px;
         }
-        #cslgFileUpload {
+        #cslgFileUploadRow {
+            margin-block: auto;
+        }
+        #cslgFileUploadInput {
             max-width: 100%;
-        }
-        #cslgFilterListRow > select {
-            flex: none;
-            width: auto;
-        }
-        #cslgFilterListInput {
-            flex: 1 1 120px;
-            min-width: 0;
-            width: auto;
-        }
-        #cslgFilterListRow .cslgActions {
-            flex: none;
-            flex-wrap: nowrap;
         }
         #cslgSettingsModal .cslgTableScroll {
             height: 400px;
-            margin: 5px 0;
             overflow-y: scroll;
         }
         #cslgSettingsModal .cslgAnswerScroll {
@@ -3237,76 +3524,88 @@ function applyStyles() {
         @media (max-width: 600px) {
             #cslgSettingsModal .cslgFormRow, #cslgAnisongdbFilterOptions .cslgFormRow {
                 grid-template-columns: minmax(0, 1fr);
-                gap: 8px;
             }
         }
-        #cslgSongListTable {
+        #cslgSettingsModal .cslgPlaylistTable {
             width: 100%;
             table-layout: fixed;
         }
-        #cslgSongListTable thead tr {
-            font-weight: bold;
+        #cslgSettingsModal .cslgPlaylistTable :is(th, td) {
+            padding: 4px 6px;
+            overflow-wrap: anywhere;
+            vertical-align: middle;
         }
-        #cslgSongListTable .number {
-            width: 30px;
+        #cslgSettingsModal .cslgPlaylistTable .number {
+            width: 68px;
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
         }
-        #cslgSongListTable .difficulty {
-            width: 30px;
+        #cslgSettingsModal .cslgPlaylistTable .difficulty {
+            width: 46px;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
         }
-        #cslgSongListTable .songType {
-            width: 45px;
+        #cslgSettingsModal .cslgPlaylistTable .action {
+            width: 84px;
         }
-        #cslgSongListTable .vintage {
-            width: 100px;
+        #cslgSettingsModal .cslgTableDetail {
+            font-size: 12px;
+            font-weight: normal;
+            opacity: .8;
         }
-        #cslgSongListTable .action {
-            width: 35px;
+        #cslgSettingsModal .cslgSortDetails, #cslgSettingsModal .cslgRowActions {
+            display: flex;
+            align-items: center;
+            gap: 6px;
         }
-        #cslgSongListTable .action i.fa-trash {
-            margin-left: 4px;
+        #cslgSettingsModal .cslgSortDetails {
+            flex-wrap: wrap;
         }
-        #cslgSongListTable .action i.fa-plus:hover {
+        #cslgSettingsModal .cslgSortButton {
+            padding: 0;
+            border: 0;
+            color: inherit;
+            font: inherit;
+            white-space: normal;
+        }
+        #cslgSettingsModal .cslgSortCaret {
+            margin-left: 3px;
+        }
+        #cslgSettingsModal .cslgRowActions button {
+            width: 20px;
+            padding: 2px 0;
+            color: inherit;
+            font-size: 14px;
+        }
+        #cslgSettingsModal .cslgRowActions button:focus {
+            outline: none;
+            box-shadow: none;
+        }
+        #cslgSettingsModal .cslgPlaylistTable tr:has(.cslgRowActions button:is(:hover, :focus-visible)) td:not(.action),
+        #cslgSettingsModal .cslgSongLinksButton:is(:hover, :focus-visible) {
+            color: var(--accentColorContrast, #4497ea);
+        }
+        #cslgSettingsModal .cslgMergeSongButton:is(:hover, :focus-visible) {
             color: #5cb85c;
         }
-        #cslgSongListTable .action i.fa-trash:hover {
+        #cslgSettingsModal .cslgRemoveSongButton:is(:hover, :focus-visible) {
             color: #d9534f;
         }
-        #cslgSongListTable th, #cslgSongListTable td {
-            padding: 0 4px;
+        #cslgSettingsModal .cslgMediaPopover {
+            max-width: min(280px, calc(100vw - 24px));
         }
-        #cslgSongListTable tr.selected td:not(.action) {
-            color: var(--accentColorContrast, #4497ea);
+        #cslgSettingsModal .cslgMediaLinks {
+            display: grid;
+            grid-template-columns: max-content minmax(0, 1fr);
+            gap: 4px 10px;
+            overflow-wrap: anywhere;
         }
-        #cslgMergedSongListTable {
-            width: 100%;
-            table-layout: fixed;
-        }
-        #cslgMergedSongListTable thead tr {
-            font-weight: bold;
-        }
-        #cslgMergedSongListTable .number {
-            width: 30px;
-        }
-        #cslgMergedSongListTable .songType {
-            width: 45px;
-        }
-        #cslgMergedSongListTable .action {
-            width: 55px;
-        }
-        #cslgMergedSongListTable .action i.fa-trash {
-            margin-left: 4px;
-        }
-        #cslgMergedSongListTable .action i.fa-chevron-up:hover, #cslgMergedSongListTable .action i.fa-chevron-down:hover {
-            color: #f0ad4e;
-        }
-        #cslgMergedSongListTable .action i.fa-trash:hover {
-            color: #d9534f;
-        }
-        #cslgMergedSongListTable th, #cslgMergedSongListTable td {
-            padding: 0 4px;
-        }
-        #cslgMergedSongListTable tr.selected td:not(.action) {
-            color: var(--accentColorContrast, #4497ea);
+        @media (max-width: 480px) {
+            #cslgSettingsModal .cslgPlaylistTable :is(th, td) { padding-inline: 3px; }
+            #cslgSettingsModal .cslgPlaylistTable .number { width: 56px; font-size: 12px; }
+            #cslgSettingsModal .cslgPlaylistTable .difficulty { width: 34px; }
+            #cslgSettingsModal .cslgPlaylistTable .action { width: 68px; }
+            #cslgSettingsModal .cslgRowActions { gap: 0; }
         }
         #cslgAnswerTable {
             width: 100%;
@@ -3323,6 +3622,9 @@ function applyStyles() {
         }
         #cslgAnswerTable th, #cslgAnswerTable td {
             padding: 0 4px;
+        }
+        #cslgHotkeyTable {
+            justify-self: start;
         }
         #cslgHotkeyTable th {
             font-weight: bold;
@@ -3362,15 +3664,12 @@ function applyStyles() {
         }
     `;
     let style = document.getElementById("customSongListGameStyle");
-    if (style) {
-        style.textContent = css.trim();
-    }
-    else {
+    if (!style) {
         style = document.createElement("style");
         style.id = "customSongListGameStyle";
-        style.textContent = css.trim();
         document.head.appendChild(style);
     }
+    style.textContent = css.trim();
 }
 
 // Manage hotkey bindings, recording, and settings editor
@@ -3637,23 +3936,27 @@ class CslTransport {
         this.cache = new Map();
         this.incoming = new Map();
         this.completed = new Map();
-        this.serial = 0;
+        // Reloads sharing a room and username should not repeat the previous sender's IDs
+        this.serial = crypto.getRandomValues(new Uint32Array(1))[0] & CSL.maxMessageId;
         this.sending = false;
         this.tick();
     }
 
     // Fill chat frames with fixed-width headers and omit fragment fields when unnecessary
     frames(session, id, round, type, value) {
-        const encoded = cslEncode(cslPack(type, value));
+        const large = CSL_PROTOCOL[type].large;
+        const limit = large ? CSL.maxResultFragments : CSL.maxFragments;
+        const digits = large ? 2 : 1;
+        const encoded = cslEncode(cslPack(type, value), large ? CSL.maxResultBytes : CSL.maxBytes);
         const singleHeader = cslFrameHeader(session, id, round, type, false);
         if (singleHeader.length + encoded.length <= CSL.frameLength) return [singleHeader + encoded];
         const prefix = cslFrameHeader(session, id, round, type, true);
-        const capacity = CSL.frameLength - prefix.length - 1;
+        const capacity = CSL.frameLength - prefix.length - digits;
         const count = Math.ceil(encoded.length / capacity);
-        if (count > CSL.maxFragments) throw new Error("Too many CSL fragments");
+        if (count > limit) throw new Error("Too many CSL fragments");
         const frames = [];
         for (let index = 0; index < count; index++) {
-            const header = prefix + chatCodec.encodeInteger((count - 1) * 128 + index, 1);
+            const header = prefix + chatCodec.encodeInteger((count - 1) * limit + index, digits);
             frames.push(header + encoded.slice(index * capacity, (index + 1) * capacity));
         }
         return frames;
@@ -3662,7 +3965,8 @@ class CslTransport {
     // Queue one message atomically and retain its fragments for bounded repair
     send(session, round, type, value, priority = 2, done = () => { }, replaceKey = "") {
         if (this.scope.closed || !this.canSend({ session, type })) return;
-        const id = ++this.serial;
+        this.serial = this.serial % CSL.maxMessageId + 1;
+        const id = this.serial;
         const frames = this.frames(session, id, round, type, value);
         if (replaceKey) this.queue = this.queue.filter(item => item.replaceKey !== replaceKey);
         if (this.queue.length + frames.length > 2048) throw new Error("CSL chat queue is full");
@@ -3733,7 +4037,7 @@ class CslTransport {
         this.completed.set(key, this.now());
         try {
             const encoded = Array.from({ length: count }, (_, part) => entry.parts.get(part)).join("");
-            const value = cslUnpack(type, cslDecode(encoded));
+            const value = cslUnpack(type, cslDecode(encoded, CSL_PROTOCOL[type].large ? CSL.maxResultBytes : CSL.maxBytes));
             if (!value) return;
             if (type === CSL_MESSAGE.REPAIR) this.repair(session, value);
             else this.receiveMessage(envelope, value);
@@ -3745,7 +4049,7 @@ class CslTransport {
 
     // Resend only requested fragments of an existing cached message
     repair(session, request) {
-        if (!request || request.to !== this.name || !Array.isArray(request.missing) || request.missing.length > CSL.maxFragments) return;
+        if (!request || request.to !== this.name || !Array.isArray(request.missing) || request.missing.length > CSL.maxResultFragments) return;
         const cached = this.cache.get(`${session}:${request.id}`);
         if (!cached || (cached.lastRepair !== undefined && this.now() - cached.lastRepair < 1000)) return;
         cached.lastRepair = this.now();
@@ -3781,6 +4085,14 @@ class CslTransport {
         this.scope.after(800, () => this.tick());
     }
 
+    // A returning peer starts a new transport even if their username is unchanged
+    forgetPeer(session, name) {
+        const prefix = session + ":" + name + ":";
+        for (const map of [this.incoming, this.completed]) {
+            for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
+        }
+    }
+
     // Remove pending transfers when their session is no longer relevant
     cancel(session) {
         this.queue = this.queue.filter(item => item.session !== session);
@@ -3807,6 +4119,264 @@ class CslTransport {
     }
 }
 
+// Track revisions, receipts, and verified answers for exactly one song
+class CslAnswers {
+    constructor(session) {
+        this.session = session;
+        this.commits = new Map();
+        this.localAnswers = new Map();
+        this.verified = {};
+        this.revision = 0;
+        this.ackRevision = 0;
+        this.revealAckRevision = 0;
+        this.sealed = false;
+        this.frozen = false;
+    }
+
+    // Freeze local input once, allowing AMQ's normal auto-submit handler to run
+    freeze() {
+        const session = this.session;
+        if (this.frozen) return;
+        this.autoSubmitting = true;
+        session.hooks.lock(session);
+        this.autoSubmitting = false;
+        this.frozen = true;
+    }
+
+    // Measure submission time within the current round's guess window
+    answerTime() {
+        const session = this.session;
+        return Math.max(0, Math.min((session.now() - this.started) / 1000, session.config.guessTime + session.config.extraGuessTime));
+    }
+
+    // Store solo answers directly and commit multiplayer answers for later reveal
+    async submit(answer) {
+        const session = this.session;
+        if ((session.phase !== "guessing" || this.frozen) && !this.autoSubmitting) return false;
+        const player = session.self;
+        if (!player?.connected || player.activeFrom > session.round || typeof answer !== "string") return false;
+        if (new TextEncoder().encode(answer).length > 512) {
+            session.hooks.warning("Answer is too long to send");
+            return false;
+        }
+        if (session.solo) {
+            const time = this.answerTime();
+            this.verified[player.id] = { answer, time };
+            session.hooks.answered(session, player.id, time);
+            return true;
+        }
+        const round = session.round;
+        const revision = ++this.revision;
+        const secret = cslRandom(12);
+        const record = { revision, answer, secret };
+        this.localAnswers.set(revision, record);
+        const hash = await cslCommitment(session.id, round, revision, answer, secret);
+        if (session.current.answers !== this || revision !== this.revision || !["guessing", "locking"].includes(session.phase)) return false;
+        record.hash = hash;
+        this.retryCommit(record, round);
+        return true;
+    }
+
+    // Repair a wholly lost commitment as well as a partially received transfer
+    retryCommit(record, round, attempt = 0) {
+        const session = this.session;
+        if (session.current.answers !== this || record.revision !== this.revision) return;
+        if (this.ackRevision >= record.revision || !["guessing", "locking"].includes(session.phase) || attempt >= 3) return;
+        session.send(CSL_MESSAGE.COMMIT, { revision: record.revision, hash: record.hash }, round, 0, () => { }, "answer");
+        session.current.scope.after(700, () => this.retryCommit(record, round, attempt + 1));
+    }
+
+    // Retry a complete reveal until the host confirms it or collection ends
+    retryReveal(record, round, attempt = 0) {
+        const session = this.session;
+        if (session.current.answers !== this || session.phase !== "collecting") return;
+        if (this.revealAckRevision >= record.revision || attempt >= 3) return;
+        session.send(CSL_MESSAGE.REVEAL, { revision: record.revision, answer: record.answer, secret: record.secret }, round, 0);
+        session.current.scope.after(1000, () => this.retryReveal(record, round, attempt + 1));
+    }
+
+    // Verify a reveal against the commitment frozen before any answers were exposed
+    async reveal(sender, value) {
+        const session = this.session;
+        if (!session.isHost || session.phase !== "collecting") return;
+        if (!value || typeof value.answer !== "string" || !/^[a-f0-9]{24}$/.test(value.secret)) return;
+        if (new TextEncoder().encode(value.answer).length > 512) return;
+        const player = session.players.find(player => player.name === sender);
+        const commit = this.commits.get(sender);
+        const round = session.round;
+        if (!player || !commit || commit.revision !== value.revision) return;
+        if (this.verified[player.id]) {
+            session.send(CSL_MESSAGE.REVEAL_RECEIPT, { to: sender, revision: value.revision }, round, 0);
+            return;
+        }
+        const hash = await cslCommitment(session.id, round, value.revision, value.answer, value.secret);
+        if (session.current.answers !== this || session.phase !== "collecting" || session.current.transitionPending || hash !== commit.hash) return;
+        this.verified[player.id] = { answer: value.answer, time: commit.time };
+        session.send(CSL_MESSAGE.REVEAL_RECEIPT, { to: sender, revision: value.revision }, round, 0);
+        if (!this.missingReveals().length) session.finishRound();
+    }
+
+    // Resolve commitments still awaiting their matching answer reveal
+    missingReveals() {
+        const session = this.session;
+        return [...this.commits.keys()].filter(name => {
+            const player = session.players.find(player => player.name === name);
+            return !this.verified[player.id];
+        });
+    }
+
+    // Accept newer commitments and acknowledge identical retries from the sender
+    receiveCommit(sender, player, round, value) {
+        const session = this.session;
+        if (!player || !player.connected || player.activeFrom > round || round !== session.round) return;
+        if (this.sealed || !["guessing", "locking"].includes(session.phase)) return;
+        if (!Number.isInteger(value.revision) || value.revision <= 0 || value.revision > 10000) return;
+        if (!/^[A-Za-z0-9_-]{43}$/.test(value.hash)) return;
+
+        const previous = this.commits.get(sender);
+        const newer = !previous || previous.revision < value.revision;
+        const identical = previous && previous.revision === value.revision && previous.hash === value.hash;
+        if (session.isHost && (newer || identical)) {
+            session.send(CSL_MESSAGE.COMMIT_RECEIPT, { to: sender, revision: value.revision }, round, 0, () => { }, `receipt:${sender}`);
+        }
+        if (previous && previous.revision >= value.revision) return;
+        const time = this.answerTime();
+        this.commits.set(sender, { revision: value.revision, hash: value.hash, time });
+        session.hooks.answered(session, player.id, time);
+    }
+
+    // Close the commitment window before COLLECT can wait in the chat queue
+    seal() {
+        this.sealed = true;
+        this.accepted = [...this.commits].map(([name, commit]) => [name, commit.revision]);
+        return this.accepted;
+    }
+
+    // Reveal the revision accepted by the host, even if a later edit was too late
+    collect(commits) {
+        const accepted = commits.find(([name]) => name === this.session.name);
+        if (accepted) {
+            const answer = this.localAnswers.get(accepted[1]);
+            if (answer) this.retryReveal(answer, this.session.round);
+            else this.session.hooks.warning("Your accepted answer could not be recovered");
+        }
+        else if (this.revision) this.session.hooks.warning("Your answer did not reach the host before guessing closed");
+    }
+
+    // Stop retries only for a receipt addressed to this participant
+    acknowledge(type, value) {
+        if (value.to !== this.session.name || !this.localAnswers.has(value.revision)) return;
+        if (type === CSL_MESSAGE.COMMIT_RECEIPT) this.ackRevision = Math.max(this.ackRevision, value.revision);
+        else this.revealAckRevision = Math.max(this.revealAckRevision, value.revision);
+    }
+}
+
+// Dispose of all round-local state together, including timers spanning multiple phases
+class CslRound {
+    constructor(session, number) {
+        this.number = number;
+        this.phase = "starting";
+        this.scope = new CslScope(session.clock);
+        this.phaseScope = new CslScope(session.clock);
+        this.answers = new CslAnswers(session);
+        this.participants = new Set();
+        this.votes = new Map();
+        this.voteRevision = 0;
+        this.result = null;
+        this.bufferExpired = false;
+        this.advanceRequested = false;
+        this.transitionPending = false;
+    }
+
+    enter(phase) {
+        this.phaseScope.close();
+        this.phaseScope = new CslScope(this.scope.clock);
+        this.phase = phase;
+        this.transitionPending = false;
+        this.votes.clear();
+    }
+
+    close() {
+        this.scope.close();
+        this.phaseScope.close();
+        this.phase = "closed";
+    }
+}
+
+// Handle recovery without replaying past songs or publishing hidden answers
+class CslSessionSync {
+    constructor(session) {
+        this.session = session;
+        this.lastSync = -Infinity;
+        this.waitUntilRound = 1;
+    }
+
+    // Produce a bounded snapshot without exposing unrevealed titles or answers
+    snapshot(to, nonce, isPlayer) {
+        const session = this.session;
+        if (!session.isHost || session.phase === "stopping") return;
+        const player = session.players.find(player => player.name === to);
+        if (isPlayer && player && !player.connected) {
+            player.connected = true;
+            if (player.score > 0) player.eliminated = null;
+            player.activeFrom = session.phase === "buffering" ? session.round : session.round + 1;
+        }
+        const result = session.phase === "revealing" ? { song: session.current.result.song, finished: session.current.result.finished } : null;
+        const players = result ? session.players : session.players.map(({ answer, correct, time, ...player }) => player);
+        session.send(CSL_MESSAGE.SNAPSHOT, {
+            to, nonce, config: session.config, players, q: session.applied, phase: session.phase,
+            media: [...session.media].filter(([round]) => round >= session.round).map(([round, media]) => [round, media]),
+            ...(result ? { result } : {}),
+            ...(session.phase === "collecting" ? { commits: session.current.answers.accepted } : {}),
+            paused: session.paused, ranks: session.phase === "finished" ? cslStandings(session.players, session.config.scoreType) : null
+        }, session.round, 2);
+    }
+
+    // Preserve an ongoing round during sync while keeping late arrivals at a round boundary
+    restore(snapshot, round) {
+        const session = this.session;
+        if (snapshot.q < session.applied || round < session.round || session.phase === "finished") return;
+        const reveal = snapshot.result && round === session.playedRound;
+        const ongoing = round === session.playedRound && ["guessing", "locking", "collecting"].includes(session.phase)
+            && ["guessing", "locking", "collecting"].includes(snapshot.phase);
+        const alreadyRevealed = session.phase === "revealing";
+        if (reveal) session.current.answers.freeze();
+        session.applied = snapshot.q;
+        session.players = cslClone(snapshot.players);
+        session.useRound(round);
+        session.paused = snapshot.paused;
+        if (!ongoing) session.current.enter(reveal ? "revealing" : "waiting");
+        this.waitUntilRound = ongoing || snapshot.phase === "buffering" ? round : round + 1;
+        if (reveal) {
+            session.current.result = { ...snapshot.result, players: session.players };
+            if (!alreadyRevealed) session.hooks.result(session, session.current.result);
+        }
+        else if (ongoing) {
+            if (snapshot.phase === "locking" && session.phase === "guessing") session.beginLocking();
+            if (snapshot.phase === "collecting") session.beginCollection(snapshot.commits);
+        }
+        else session.hooks.restore(session);
+        session.hooks.pause(session);
+        for (const [mediaRound, media] of snapshot.media) {
+            if (mediaRound >= this.waitUntilRound && !session.media.has(mediaRound)) {
+                session.media.set(mediaRound, media);
+                session.hooks.prepare(session, mediaRound, media);
+            }
+        }
+        if (snapshot.ranks) {
+            session.showFinalStandings(snapshot.ranks);
+        }
+    }
+
+    // Ask the host for fresh state, limiting requests during a prolonged outage
+    synchronize() {
+        const session = this.session;
+        if (session.isHost || session.now() - this.lastSync < 4000) return;
+        this.lastSync = session.now();
+        session.hooks.sync(session);
+    }
+}
+
 // Drive solo and multiplayer through the same host-authoritative round lifecycle
 class CslSession {
     // Receive immutable quiz inputs and environment-specific presentation hooks
@@ -3823,27 +4393,14 @@ class CslSession {
             connected: true,
             activeFrom: 1
         }));
-        this.scope = new CslScope(clock);
-        this.phaseScope = new CslScope(clock);
-        this.phase = "starting";
-        this.round = 0;
+        this.current = new CslRound(this, 0);
+        this.sync = new CslSessionSync(this);
         this.playedRound = 0;
         this.sequence = 0;
         this.applied = 0;
         this.media = new Map();
         this.readiness = new Map();
-        this.commits = new Map();
-        this.localAnswers = new Map();
-        this.answers = {};
-        this.roundParticipants = new Set();
-        this.votes = new Set();
-        this.revision = 0;
-        this.ackRevision = 0;
         this.paused = false;
-        this.lastSync = -Infinity;
-        this.waitUntilRound = 1;
-        this.result = null;
-        this.pendingResult = false;
     }
 
     // Identify the sole authority for transitions and scoring
@@ -3866,38 +4423,52 @@ class CslSession {
         this.hooks.start(this);
         if (!announce) return;
         const roster = this.players.map(({ id, name }) => ({ id, name }));
-        this.send(CSL_MESSAGE.BEGIN, { config: this.config, roster }, 0, 0, () => this.buffer(1));
+        this.send(CSL_MESSAGE.BEGIN, { config: this.config, roster }, 0, 0, () => {
+            if (this.phase === "starting") this.buffer(1);
+        });
     }
 
     // Route one logical message through the injected network or solo loopback
     send(type, value, round = this.round, priority = 1, done = () => { }, replaceKey = "") {
-        if (this.scope.closed) return;
+        if (this.phase === "closed" || (this.phase === "stopping" && type !== CSL_MESSAGE.STOP)) return;
         try {
             return this.emit(this.id, round, type, value, priority, done, replaceKey);
         }
         catch (error) {
             this.hooks.warning(error.message);
-            this.hooks.end(this);
+            if (this.isHost && type !== CSL_MESSAGE.STOP) this.stop();
+            else this.hooks.end(this);
         }
     }
 
     // Broadcast an ordered host decision and apply it locally after it is sent
-    publish(type, value = {}, round = this.round, done = () => { }) {
-        if (!this.isHost || this.scope.closed) return;
+    publish(type, value = {}, round = this.round) {
+        if (!this.isHost || this.phase === "closed" || this.phase === "stopping") return;
+        if (!cslValidControl(type, value, this.players, this.config)) {
+            this.hooks.warning("Unable to publish invalid quiz state (" + type + ")");
+            this.stop();
+            return;
+        }
         const payload = { ...value, q: ++this.sequence };
         this.send(type, payload, round, 1, () => {
-            if (this.scope.closed) return;
+            if (this.phase === "closed" || this.phase === "stopping") return;
             this.receive({ session: this.id, sender: this.host, round, type }, payload);
-            done();
         });
     }
 
-    // Cancel phase work before entering another phase
-    enter(phase) {
-        this.phaseScope.close();
-        this.phaseScope = new CslScope(this.clock);
-        this.phase = phase;
-        this.votes.clear();
+    get round() {
+        return this.current.number;
+    }
+
+    get phase() {
+        return this.current.phase;
+    }
+
+    // Keep the prepared round when PLAY follows a local buffer or recovery
+    useRound(round) {
+        if (this.round === round) return;
+        this.current.close();
+        this.current = new CslRound(this, round);
     }
 
     // Send only media information before guessing, keeping titles on the host
@@ -3912,15 +4483,15 @@ class CslSession {
 
     // Wait a bounded time for preparation, then continue even when media fails
     buffer(round) {
-        if (this.scope.closed || !this.isHost) return;
-        this.round = round;
-        this.enter("buffering");
+        if (!this.isHost || this.phase === "closed" || this.phase === "stopping") return;
+        this.useRound(round);
+        this.current.enter("buffering");
         this.hooks.buffer(this);
-        this.phaseScope.after(CSL.bufferTime, () => {
+        this.current.phaseScope.after(CSL.bufferTime, () => {
             const status = this.readiness.get(round) || new Map();
             const missing = this.active().filter(player => !status.has(player.name));
             if (missing.length) this.hooks.warning(`Song ${round}: continuing without ${missing.map(player => player.name).join(", ")} (loading timed out)`);
-            this.bufferExpired = true;
+            this.current.bufferExpired = true;
             this.maybePlay();
         });
         this.prepare(round);
@@ -3929,10 +4500,10 @@ class CslSession {
 
     // Start exactly once when everyone responds or the loading deadline expires
     maybePlay() {
-        if (!this.isHost || this.phase !== "buffering" || this.paused || this.playPending) return;
+        if (!this.isHost || this.phase !== "buffering" || this.paused || this.current.transitionPending) return;
         const status = this.readiness.get(this.round) || new Map();
-        if (!this.bufferExpired && this.active().some(player => !status.has(player.name))) return;
-        this.playPending = true;
+        if (!this.current.bufferExpired && this.active().some(player => !status.has(player.name))) return;
+        this.current.transitionPending = true;
         this.publish(CSL_MESSAGE.PLAY, {}, this.round);
     }
 
@@ -3948,116 +4519,37 @@ class CslSession {
         this.maybePlay();
     }
 
-    // Freeze local input once, allowing AMQ's normal auto-submit handler to run
-    freeze() {
-        if (this.frozen) return;
-        this.autoSubmitting = true;
-        this.hooks.lock(this);
-        this.autoSubmitting = false;
-        this.frozen = true;
-    }
-
-    // Measure submission time within the current round's guess window
-    answerTime() {
-        return Math.max(0, Math.min((this.now() - this.started) / 1000, this.config.guessTime + this.config.extraGuessTime));
-    }
-
-    // Store solo answers directly and commit multiplayer answers for later reveal
-    async submit(answer) {
-        if ((this.phase !== "guessing" || this.frozen) && !this.autoSubmitting) return false;
-        if (!this.self || !this.self.connected || this.self.activeFrom > this.round || typeof answer !== "string") return false;
-        if (new TextEncoder().encode(answer).length > 512) {
-            this.hooks.warning("Answer is too long to send");
-            return false;
-        }
-        if (this.solo) {
-            const time = this.answerTime();
-            this.answers[this.self.id] = { answer, time };
-            this.hooks.answered(this, this.self.id, time);
-            return true;
-        }
-        const round = this.round;
-        const revision = ++this.revision;
-        const secret = cslRandom(12);
-        const record = { revision, answer, secret };
-        this.localAnswers.set(revision, record);
-        const hash = await cslCommitment(this.id, round, revision, answer, secret);
-        if (this.scope.closed || this.round !== round || revision !== this.revision || !["guessing", "locking"].includes(this.phase)) return false;
-        record.hash = hash;
-        this.retryCommit(record, round);
-        return true;
-    }
-
-    // Repair a wholly lost commitment as well as a partially received transfer
-    retryCommit(record, round, attempt = 0) {
-        if (this.scope.closed || round !== this.round || record.revision !== this.revision) return;
-        if (this.ackRevision >= record.revision || !["guessing", "locking"].includes(this.phase) || attempt >= 3) return;
-        this.send(CSL_MESSAGE.COMMIT, { revision: record.revision, hash: record.hash }, round, 0, () => { }, "answer");
-        this.scope.after(700, () => this.retryCommit(record, round, attempt + 1));
-    }
-
-    // Retry a complete reveal until the host confirms it or collection ends
-    retryReveal(record, round, attempt = 0) {
-        if (this.scope.closed || round !== this.round || this.phase !== "collecting" || this.revealAckRevision >= record.revision || attempt >= 3) return;
-        this.send(CSL_MESSAGE.REVEAL, { revision: record.revision, answer: record.answer, secret: record.secret }, round, 0);
-        this.scope.after(1000, () => this.retryReveal(record, round, attempt + 1));
-    }
-
     // Record one phase-specific skip vote from the local participant
-    vote() {
-        if (this.self && this.self.connected && ["guessing", "revealing"].includes(this.phase)) this.send(CSL_MESSAGE.SKIP, { phase: this.phase });
+    vote(enabled) {
+        if (this.self?.connected && ["guessing", "revealing"].includes(this.phase)) {
+            this.send(CSL_MESSAGE.SKIP, { phase: this.phase, enabled, revision: ++this.current.voteRevision });
+        }
     }
 
-    // Advance after unanimous votes without allowing dead or missing peers to stall
+    // Advance when every active player has voted for the current phase
     checkVotes() {
-        if (!this.isHost || !this.active().length || this.active().some(player => !this.votes.has(player.name))) return;
+        if (!this.isHost) return;
+        const active = this.active();
+        if (!active.length || active.some(player => !this.current.votes.get(player.name)?.enabled)) return;
         if (this.phase === "guessing") this.lock();
         else if (this.phase === "revealing") this.advance();
     }
 
     // Stop guessing, then reserve a short window for in-flight commitments
     lock() {
-        if (!this.isHost || this.phase !== "guessing" || this.lockPending) return;
-        this.lockPending = true;
+        if (!this.isHost || this.phase !== "guessing" || this.current.transitionPending) return;
+        this.current.transitionPending = true;
         this.publish(CSL_MESSAGE.LOCK);
-    }
-
-    // Verify a reveal against the commitment frozen before any answers were exposed
-    async reveal(sender, value) {
-        if (!this.isHost || this.phase !== "collecting") return;
-        if (!value || typeof value.answer !== "string" || !/^[a-f0-9]{24}$/.test(value.secret)) return;
-        if (new TextEncoder().encode(value.answer).length > 512) return;
-        const player = this.players.find(player => player.name === sender);
-        const commit = this.commits.get(sender);
-        const round = this.round;
-        if (!player || !commit || commit.revision !== value.revision) return;
-        if (this.answers[player.id]) {
-            this.send(CSL_MESSAGE.REVEAL_RECEIPT, { to: sender, revision: value.revision }, round, 0);
-            return;
-        }
-        const hash = await cslCommitment(this.id, round, value.revision, value.answer, value.secret);
-        if (this.scope.closed || this.round !== round || this.phase !== "collecting" || hash !== commit.hash) return;
-        this.answers[player.id] = { answer: value.answer, time: commit.time };
-        this.send(CSL_MESSAGE.REVEAL_RECEIPT, { to: sender, revision: value.revision }, round, 0);
-        if (!this.missingReveals().length) this.finishRound();
-    }
-
-    // Resolve commitments still awaiting their matching answer reveal
-    missingReveals() {
-        return [...this.commits.keys()].filter(name => {
-            const player = this.players.find(player => player.name === name);
-            return !this.answers[player.id];
-        });
     }
 
     // Publish scores and song metadata together so they cannot arrive out of order
     finishRound() {
-        if (!this.isHost || this.phase !== "collecting" || this.pendingResult) return;
-        this.pendingResult = true;
-        const missing = this.missingReveals();
+        if (!this.isHost || this.phase !== "collecting" || this.current.transitionPending) return;
+        this.current.transitionPending = true;
+        const missing = this.current.answers.missingReveals();
         if (missing.length) this.hooks.warning(`Missing answer reveals: ${missing.join(", ")}`);
         const song = this.plan[this.round - 1];
-        const players = cslScore(this.players, this.answers, song, this.config, this.round, this.roundParticipants);
+        const players = cslScore(this.players, this.current.answers.verified, song, this.config, this.round, this.current.participants);
         const publicSong = createCslResultSong(song);
         const living = players.filter(player => player.connected && player.score > 0);
         const lastSong = this.round === this.config.totalSongs;
@@ -4069,15 +4561,13 @@ class CslSession {
 
     // Finish the reveal while paused and defer the next round until the host resumes
     advance() {
-        if (!this.isHost || this.phase !== "revealing" || this.advancePending) return;
-        this.advanceRequested = true;
-        if (this.paused && !this.result.finished) return;
-        this.advancePending = true;
-        if (this.result.finished) this.publish(CSL_MESSAGE.FINAL, { ranks: cslStandings(this.players, this.config.scoreType) });
+        if (!this.isHost || this.phase !== "revealing" || this.current.transitionPending) return;
+        this.current.advanceRequested = true;
+        if (this.paused && !this.current.result.finished) return;
+        this.current.transitionPending = true;
+        if (this.current.result.finished) this.publish(CSL_MESSAGE.FINAL, { ranks: cslStandings(this.players, this.config.scoreType) });
         else {
-            this.bufferExpired = false;
             this.buffer(this.round + 1);
-            this.advancePending = false;
         }
     }
 
@@ -4088,11 +4578,20 @@ class CslSession {
 
     // Announce host-controlled return to the server's still-existing lobby
     stop() {
-        if (this.isHost) {
-            this.enter("stopping");
-            this.publish(CSL_MESSAGE.STOP);
-        }
-        else this.hooks.warning("The host controls returning to the lobby; use Leave to exit");
+        if (!this.isHost) return this.hooks.warning("The host controls returning to the lobby; use Leave to exit");
+        if (this.phase === "stopping" || this.phase === "closed") return;
+        this.current.scope.close();
+        this.current.enter("stopping");
+        const payload = { q: ++this.sequence };
+        // Repeat this terminal decision since there is no later packet to reveal a gap
+        const sendStop = remaining => {
+            this.send(CSL_MESSAGE.STOP, payload, this.round, 0, () => {
+                if (remaining) this.current.phaseScope.after(250, () => sendStop(remaining - 1));
+                else this.hooks.end(this);
+            });
+        };
+        this.current.phaseScope.after(2000, () => this.hooks.end(this));
+        sendStop(this.solo ? 0 : 2);
     }
 
     // Mark disconnected players so readiness and votes keep making progress
@@ -4100,168 +4599,90 @@ class CslSession {
         const player = this.players.find(player => player.name === name);
         if (!this.isHost || !player?.connected) return;
         player.connected = false;
-        player.eliminated = this.round;
+        for (const status of this.readiness.values()) status.delete(name);
+        this.current.votes.delete(name);
+        if (this.round) player.eliminated ??= this.round;
         this.publish(CSL_MESSAGE.CONNECTION, { name, connected: false });
         this.maybePlay();
         this.checkVotes();
     }
 
-    // Produce a bounded snapshot without exposing unrevealed titles or answers
-    snapshot(to, nonce) {
-        if (!this.isHost) return;
-        const player = this.players.find(player => player.name === to);
-        if (player && !player.connected) {
-            player.connected = true;
-            player.activeFrom = this.phase === "buffering" ? this.round : this.round + 1;
-        }
-        const result = this.phase === "revealing" ? { song: this.result.song, finished: this.result.finished } : null;
-        const players = result ? this.players : this.players.map(({ answer, correct, time, ...player }) => player);
-        this.send(CSL_MESSAGE.SNAPSHOT, {
-            to, nonce, config: this.config, players, q: this.applied, phase: this.phase,
-            media: [...this.media].filter(([round]) => round >= this.round).map(([round, media]) => [round, media]),
-            ...(result ? { result } : {}),
-            ...(this.phase === "collecting" ? { commits: [...this.commits].map(([name, commit]) => [name, commit.revision]) } : {}),
-            paused: this.paused, ranks: this.phase === "finished" ? cslStandings(this.players, this.config.scoreType) : null
-        }, this.round, 2);
-    }
-
-    // Preserve an ongoing round during sync while keeping late arrivals at a round boundary
-    restore(snapshot, round) {
-        if (snapshot.q < this.applied) return;
-        const reveal = snapshot.result && round === this.playedRound;
-        const ongoing = round === this.playedRound && ["guessing", "locking", "collecting"].includes(this.phase)
-            && ["guessing", "locking", "collecting"].includes(snapshot.phase);
-        const alreadyRevealed = this.phase === "revealing";
-        if (reveal) this.freeze();
-        this.applied = snapshot.q;
-        this.players = cslClone(snapshot.players);
-        this.round = round;
-        this.paused = snapshot.paused;
-        if (!ongoing) this.enter(reveal ? "revealing" : "waiting");
-        this.waitUntilRound = ongoing || snapshot.phase === "buffering" ? round : round + 1;
-        if (reveal) {
-            this.result = { ...snapshot.result, players: this.players };
-            if (!alreadyRevealed) this.hooks.result(this, this.result);
-        }
-        else if (ongoing) {
-            if (snapshot.phase === "locking" && this.phase === "guessing") this.beginLocking();
-            if (snapshot.phase === "collecting") this.beginCollection(snapshot.commits);
-        }
-        else this.hooks.restore(this);
-        this.hooks.pause(this);
-        for (const [mediaRound, media] of snapshot.media) {
-            if (mediaRound >= this.waitUntilRound && !this.media.has(mediaRound)) {
-                this.media.set(mediaRound, media);
-                this.hooks.prepare(this, mediaRound, media);
-            }
-        }
-        if (snapshot.ranks) {
-            this.enter("finished");
-            this.hooks.finish(this, snapshot.ranks);
-        }
-    }
-
-    // Ask the host for fresh state, limiting requests during a prolonged outage
-    synchronize() {
-        if (this.isHost || this.now() - this.lastSync < 4000) return;
-        this.lastSync = this.now();
-        this.hooks.sync(this);
-    }
-
     // Capture scoring participants before any gameplay callbacks can change connection state
     beginGuessing(round) {
-        this.round = round;
+        this.useRound(round);
         this.playedRound = round;
-        this.roundParticipants = new Set(this.active().map(player => player.id));
-        this.enter("guessing");
-        this.playPending = false;
-        this.bufferExpired = false;
-        this.lockPending = false;
-        this.advancePending = false;
-        this.advanceRequested = false;
-        this.pendingResult = false;
-        this.commits.clear();
-        this.localAnswers.clear();
-        this.answers = {};
-        this.result = null;
-        this.revision = 0;
-        this.ackRevision = 0;
-        this.revealAckRevision = 0;
-        this.frozen = false;
-        this.started = this.now();
+        this.current.participants = new Set(this.active().map(player => player.id));
+        this.current.enter("guessing");
+        this.current.answers.started = this.now();
         this.hooks.play(this);
-        this.phaseScope.after(this.config.guessTime * 1000, () => {
+        this.current.phaseScope.after(this.config.guessTime * 1000, () => {
             if (this.config.extraGuessTime) this.hooks.extra(this);
         });
-        this.phaseScope.after((this.config.guessTime + this.config.extraGuessTime) * 1000, () => {
-            this.freeze();
+        this.current.phaseScope.after((this.config.guessTime + this.config.extraGuessTime) * 1000, () => {
+            this.current.answers.freeze();
             this.lock();
         });
-        if (this.isHost) this.scope.after(100, () => this.prepare(round + 1));
+        if (this.isHost) this.current.scope.after(100, () => this.prepare(round + 1));
         for (const oldRound of this.media.keys()) if (oldRound < round) this.media.delete(oldRound);
         for (const oldRound of this.readiness.keys()) if (oldRound < round) this.readiness.delete(oldRound);
     }
 
     // Hold solo results for 500 ms or allow multiplayer commitments to finish arriving
     beginLocking() {
-        this.freeze();
-        this.enter("locking");
+        this.current.answers.freeze();
+        this.current.enter("locking");
         if (!this.isHost) return;
-        this.phaseScope.after(this.solo ? CSL.soloAnswerDelay : CSL.deliveryGrace, () => {
+        this.current.phaseScope.after(this.solo ? CSL.soloAnswerDelay : CSL.deliveryGrace, () => {
             if (this.solo) this.beginCollection();
-            else this.publish(CSL_MESSAGE.COLLECT, { commits: [...this.commits].map(([name, commit]) => [name, commit.revision]) });
+            else this.publish(CSL_MESSAGE.COLLECT, { commits: this.current.answers.seal() });
         });
     }
 
     // Score solo immediately after its delay or collect the frozen multiplayer reveals
     beginCollection(commits = []) {
-        this.freeze();
-        this.enter("collecting");
+        this.current.answers.freeze();
+        this.current.enter("collecting");
         if (this.solo) {
             this.finishRound();
             return;
         }
-        const accepted = commits.find(([name]) => name === this.name);
-        if (accepted) {
-            const answer = this.localAnswers.get(accepted[1]);
-            if (answer) this.retryReveal(answer, this.round);
-            else this.hooks.warning("Your accepted answer could not be recovered");
-        }
-        else if (this.revision) this.hooks.warning("Your answer did not reach the host before guessing closed");
-        if (this.isHost) this.phaseScope.after(this.commits.size ? CSL.collectTime : 50, () => this.finishRound());
+        this.current.answers.collect(commits);
+        if (this.isHost) this.current.phaseScope.after(this.current.answers.commits.size ? CSL.collectTime : 50, () => this.finishRound());
     }
 
     // Apply one authoritative round result and schedule the existing replay duration
     applyResults(value) {
         this.players = cslClone(value.players);
-        this.result = value;
+        this.current.result = value;
         const waiting = this.phase === "waiting" && this.playedRound !== this.round;
-        if (!waiting) this.freeze();
-        this.enter(waiting ? "waiting" : "revealing");
+        if (!waiting) this.current.answers.freeze();
+        this.current.enter(waiting ? "waiting" : "revealing");
         if (waiting) this.hooks.restore(this);
         else this.hooks.result(this, value);
-        if (this.isHost) this.phaseScope.after(this.config.fastSkip ? CSL.fastRevealTime : CSL.revealTime, () => this.advance());
+        if (this.isHost) this.current.phaseScope.after(this.config.fastSkip ? CSL.fastRevealTime : CSL.revealTime, () => this.advance());
     }
 
     // Display final ranks and keep the automatic return-to-lobby delay
     showFinalStandings(ranks) {
-        this.enter("finished");
+        this.current.enter("finished");
         this.hooks.finish(this, ranks);
-        if (this.isHost) this.phaseScope.after(this.config.fastSkip ? 4000 : 8000, () => this.stop());
+        const delay = this.config.fastSkip ? 4000 : 8000;
+        if (this.isHost) this.current.phaseScope.after(delay, () => this.stop());
+        else this.current.phaseScope.after(delay + 1500, () => this.hooks.end(this));
     }
 
     // Apply validated host decisions or participant requests exactly once
     receive(envelope, value) {
-        if (this.scope.closed || envelope.session !== this.id || !value || typeof value !== "object") return;
+        if (this.phase === "closed" || this.phase === "stopping" || envelope.session !== this.id || !value || typeof value !== "object") return;
         const { sender, type, round } = envelope;
         const fromHost = sender === this.host;
         const player = this.players.find(player => player.name === sender);
         if (type === CSL_MESSAGE.ANNOUNCE) {
-            if (fromHost && value.q > this.applied) this.synchronize();
+            if (fromHost && value.q > this.applied) this.sync.synchronize();
             return;
         }
         if (type === CSL_MESSAGE.PREPARE) {
-            if (!fromHost || !(round >= this.waitUntilRound && round >= this.round && round <= this.round + 1)) return;
+            if (!fromHost || !(round >= this.sync.waitUntilRound && round >= this.round && round <= this.round + 1)) return;
             if (this.media.has(round) || !cslValidMedia(value)) return;
             this.media.set(round, value);
             this.hooks.prepare(this, round, value);
@@ -4279,113 +4700,82 @@ class CslSession {
             return;
         }
         if (type === CSL_MESSAGE.COMMIT) {
-            this.receiveCommit(sender, player, round, value);
+            this.current.answers.receiveCommit(sender, player, round, value);
             return;
         }
-        if (type === CSL_MESSAGE.COMMIT_RECEIPT) {
-            if (!fromHost || round !== this.round || value.to !== this.name) return;
-            if (Number.isInteger(value.revision) && value.revision <= this.revision) {
-                this.ackRevision = Math.max(this.ackRevision, value.revision);
-            }
-            return;
-        }
-        if (type === CSL_MESSAGE.REVEAL_RECEIPT) {
-            if (!fromHost || round !== this.round || value.to !== this.name) return;
-            if (this.localAnswers.has(value.revision)) {
-                this.revealAckRevision = Math.max(this.revealAckRevision, value.revision);
-            }
+        if (type === CSL_MESSAGE.COMMIT_RECEIPT || type === CSL_MESSAGE.REVEAL_RECEIPT) {
+            if (fromHost && round === this.round) this.current.answers.acknowledge(type, value);
             return;
         }
         if (type === CSL_MESSAGE.REVEAL) {
-            if (round === this.round) this.reveal(sender, value).catch(error => this.hooks.warning(error.message));
+            if (round === this.round) this.current.answers.reveal(sender, value).catch(error => this.hooks.warning(error.message));
             return;
         }
         if (type === CSL_MESSAGE.SKIP) {
             if (!this.isHost || !player || !player.connected || !(player.activeFrom <= round)) return;
             if (round !== this.round || value.phase !== this.phase) return;
-            this.votes.add(sender);
+            if (typeof value.enabled !== "boolean" || !Number.isSafeInteger(value.revision)) return;
+            if (value.revision <= (this.current.votes.get(sender)?.revision ?? 0)) return;
+            this.current.votes.set(sender, value);
             this.checkVotes();
             return;
         }
         if (fromHost) this.receiveControl(type, round, value);
     }
 
-    // Accept newer commitments and acknowledge identical retries from the sender
-    receiveCommit(sender, player, round, value) {
-        if (!player || !player.connected || !(player.activeFrom <= round) || round !== this.round) return;
-        if (!["guessing", "locking"].includes(this.phase)) return;
-        if (!Number.isInteger(value.revision) || value.revision <= 0 || value.revision > 10000) return;
-        if (!/^[A-Za-z0-9_-]{43}$/.test(value.hash)) return;
-
-        const previous = this.commits.get(sender);
-        const newer = !previous || previous.revision < value.revision;
-        const identical = previous && previous.revision === value.revision && previous.hash === value.hash;
-        if (this.isHost && (newer || identical)) {
-            this.send(CSL_MESSAGE.COMMIT_RECEIPT, { to: sender, revision: value.revision }, round, 0, () => { }, `receipt:${sender}`);
-        }
-        if (previous && previous.revision >= value.revision) return;
-        const time = this.answerTime();
-        this.commits.set(sender, { revision: value.revision, hash: value.hash, time });
-        this.hooks.answered(this, player.id, time);
+    // Check phase and song boundaries before consuming the sequence number
+    acceptsTransition(type, round) {
+        const phases = CSL_PROTOCOL[type].phases;
+        if (!phases) return true;
+        if (!phases.includes(this.phase)) return false;
+        if (type !== CSL_MESSAGE.PLAY) return round === this.round;
+        if (round < this.sync.waitUntilRound || round > this.config.totalSongs || !this.media.has(round)) return false;
+        if (round === this.round) return this.phase === "buffering" || this.phase === "waiting";
+        return round === this.round + 1;
     }
 
     // Enforce host sequencing before applying a gameplay transition
     receiveControl(type, round, value) {
         if (!Number.isSafeInteger(value.q) || value.q <= this.applied) return;
-        const controlTypes = [
-            CSL_MESSAGE.PLAY, CSL_MESSAGE.LOCK, CSL_MESSAGE.COLLECT, CSL_MESSAGE.RESULT,
-            CSL_MESSAGE.FINAL, CSL_MESSAGE.PAUSE, CSL_MESSAGE.CONNECTION, CSL_MESSAGE.STOP
-        ];
-        if (!controlTypes.includes(type)) return;
+        if (!CSL_PROTOCOL[type]?.sequenced) return;
         if (type === CSL_MESSAGE.STOP) {
             this.applied = value.q;
             this.hooks.end(this);
             return;
         }
-        if (value.q !== this.applied + 1) {
-            this.synchronize();
+        if (value.q !== this.applied + 1 || !this.acceptsTransition(type, round)) {
+            this.sync.synchronize();
             return;
         }
         if (!cslValidControl(type, value, this.players, this.config)) return;
-        if (type === CSL_MESSAGE.PLAY) {
-            const sameBufferedRound = round === this.round && ["buffering", "waiting"].includes(this.phase);
-            const nextRound = round === this.round + 1;
-            if (!this.media.has(round) || round < this.waitUntilRound || (!nextRound && !sameBufferedRound)) {
-                this.synchronize();
-                return;
-            }
-        }
         this.applied = value.q;
         if (type === CSL_MESSAGE.PAUSE) {
             this.paused = value.paused;
             this.hooks.pause(this);
             this.maybePlay();
-            if (!this.paused && this.advanceRequested) this.advance();
+            if (!this.paused && this.current.advanceRequested) this.advance();
             return;
         }
         if (type === CSL_MESSAGE.CONNECTION) {
             const target = this.players.find(player => player.name === value.name);
             if (target) {
                 target.connected = value.connected;
-                if (!target.connected) target.eliminated = round;
+                if (!target.connected && round) target.eliminated ??= round;
             }
             this.maybePlay();
             this.checkVotes();
             return;
         }
         if (type === CSL_MESSAGE.PLAY) this.beginGuessing(round);
-        else if (type === CSL_MESSAGE.LOCK && round === this.round && this.phase !== "waiting") this.beginLocking();
-        else if (type === CSL_MESSAGE.COLLECT && round === this.round && this.phase !== "waiting") this.beginCollection(value.commits);
-        else if (type === CSL_MESSAGE.RESULT && round === this.round) this.applyResults(value);
+        else if (type === CSL_MESSAGE.LOCK && this.phase !== "waiting") this.beginLocking();
+        else if (type === CSL_MESSAGE.COLLECT && this.phase !== "waiting") this.beginCollection(value.commits);
+        else if (type === CSL_MESSAGE.RESULT) this.applyResults(value);
         else if (type === CSL_MESSAGE.FINAL) this.showFinalStandings(value.ranks);
     }
 
     // Invalidate timers and asynchronous answer work when this quiz ends
     close() {
-        this.scope.close();
-        this.phaseScope.close();
-        this.phase = "closed";
-        this.localAnswers.clear();
+        this.current.close();
     }
 }
 
@@ -4606,15 +4996,20 @@ class CslAmqAdapter {
 
     // Reconstruct the real server lobby using server membership and original IDs
     end() {
-        const players = [...this.serverPlayers.values()].map(player => ({ ...player, ready: true, teamNumber: null, multipleChoice: false }));
+        const players = [...this.serverPlayers.values()];
         const spectators = gameChat.spectators.map(player => ({ name: player.name, gamePlayerId: null }));
-        const ownIsSpectator = !players.some(player => player.name === selfName);
+        const ownPlayer = this.serverPlayers.get(selfName);
+        const ownIsSpectator = !ownPlayer;
         quiz.cslActive = false;
         quiz.isSpectator = ownIsSpectator;
         fireListener("quiz over", {
             spectators, inLobby: true, settings: this.originalSettings, soloMode: this.originalSolo,
             inQueue: [], hostName: lobby.hostName, gameId: lobby.gameId, players, numberOfTeams: 0, teamFullMap: {}, songPool: {}
         });
+        if (ownPlayer && !lobby.isHost) {
+            lobby.isReady = ownPlayer.ready;
+            lobby.updateMainButton();
+        }
     }
 }
 
@@ -4706,7 +5101,7 @@ class CslController {
             this.announce();
             if (data.name === selfName) {
                 this.joiningAsPlayer = false;
-                this.roomScope.after(4200, () => this.sync());
+                this.roomScope.after(CSL.syncDelay, () => this.sync());
             }
             if (!this.session) return;
             this.adapter.serverPlayers.set(data.name, cslClone(data));
@@ -4714,6 +5109,12 @@ class CslController {
             const player = this.session.players.find(player => player.name === data.name);
             if (player && quiz.players[player.id]) fireListener("Rejoining Player", { name: data.name, gamePlayerId: player.id });
             if (!player && this.session.isHost) lobby.changeToSpectator(data.name);
+        });
+        bindGameListener("Player Ready Change", change => {
+            if (!this.session) return;
+            for (const player of this.adapter.serverPlayers.values()) {
+                if (player.gamePlayerId === change.gamePlayerId) player.ready = change.ready;
+            }
         });
         bindGameListener("New Spectator", () => this.announce());
         bindGameListener("Player Changed To Spectator", data => {
@@ -4740,7 +5141,9 @@ class CslController {
             lobby.leave({ supressServerMsg: true });
         });
         bindGameListener("Room Settings Changed", data => {
-            if (this.session) Object.assign(this.adapter.originalSettings, cslClone(data.changes));
+            if (!this.session) return;
+            Object.assign(this.adapter.originalSettings, cslClone(data.changes));
+            for (const player of this.adapter.serverPlayers.values()) player.ready = player.name === lobby.hostName;
         });
     }
 
@@ -4765,8 +5168,9 @@ class CslController {
         QuizTypeAnswerInputController.prototype.submitAnswer = function (answer) {
             const session = controller.session;
             if (!session) return submit.apply(this, arguments);
-            session.submit(answer).then(sent => {
-                if (!sent || controller.session !== session) return;
+            const round = session.current;
+            round.answers.submit(answer).then(sent => {
+                if (!sent || controller.session !== session || session.current !== round) return;
                 this.skipController.highlight = true;
                 fireListener("quiz answer", { answer, success: true });
                 if (options.autoVoteSkipGuess) this.skipController.voteSkip();
@@ -4777,7 +5181,7 @@ class CslController {
         quiz.skipController.sendSkipVote = function () {
             if (!controller.session) return skip.apply(this, arguments);
             clearTimeout(this.autoVoteTimeout);
-            controller.session.vote();
+            controller.session.vote(this.toggled);
         };
         const videoReady = quiz.videoReady;
         // Associate native readiness with its exact session-and-round video ID
@@ -4837,7 +5241,7 @@ class CslController {
     sessionId() {
         if (this.roomId !== lobby.gameId || !cslSupportedRoom()) return "";
         if (this.session) {
-            if (this.session.scope.closed || this.session.host !== lobby.hostName) return "";
+            if (this.session.phase === "closed" || this.session.host !== lobby.hostName) return "";
             return this.session.id;
         }
         const discovery = this.discovery;
@@ -4889,23 +5293,15 @@ class CslController {
         if (!roomSender) return false;
         if (type === CSL_MESSAGE.SYNC) return this.session?.isHost && session === this.session.id;
         if (!this.session && lobby.inLobby && sender === lobby.hostName && !this.isEndedSession(session)) {
-            const discoveryTypes = [
-                CSL_MESSAGE.ANNOUNCE, CSL_MESSAGE.PREPARE, CSL_MESSAGE.PLAY, CSL_MESSAGE.LOCK,
-                CSL_MESSAGE.COLLECT, CSL_MESSAGE.RESULT, CSL_MESSAGE.FINAL, CSL_MESSAGE.PAUSE, CSL_MESSAGE.CONNECTION
-            ];
-            if (discoveryTypes.includes(type)) return true;
+            if (type === CSL_MESSAGE.ANNOUNCE || type === CSL_MESSAGE.PREPARE
+                || (CSL_PROTOCOL[type]?.sequenced && type !== CSL_MESSAGE.STOP)) return true;
         }
         if (type === CSL_MESSAGE.SNAPSHOT) return session === this.sessionId() && sender === lobby.hostName && Boolean(this.syncNonce);
         if (type === CSL_MESSAGE.BEGIN) return !this.session && lobby.inLobby && sender === lobby.hostName && !this.isEndedSession(session);
         if (!this.session && [CSL_MESSAGE.REPAIR, CSL_MESSAGE.STOP].includes(type)) return session === this.sessionId() && sender === lobby.hostName;
         if (session !== this.session?.id) return false;
-        const hostTypes = [
-            CSL_MESSAGE.PREPARE, CSL_MESSAGE.PLAY, CSL_MESSAGE.LOCK, CSL_MESSAGE.COLLECT,
-            CSL_MESSAGE.RESULT, CSL_MESSAGE.FINAL, CSL_MESSAGE.PAUSE, CSL_MESSAGE.CONNECTION,
-            CSL_MESSAGE.STOP, CSL_MESSAGE.ANNOUNCE, CSL_MESSAGE.COMMIT_RECEIPT, CSL_MESSAGE.REVEAL_RECEIPT
-        ];
-        if (hostTypes.includes(type)) return sender === this.session.host;
-        return [CSL_MESSAGE.COMMIT, CSL_MESSAGE.REVEAL, CSL_MESSAGE.READY, CSL_MESSAGE.SKIP, CSL_MESSAGE.REPAIR].includes(type);
+        const definition = CSL_PROTOCOL[type];
+        return Boolean(definition && (!definition.host || sender === this.session.host));
     }
 
     // Handle lobby prompts and transport frames independently of rendering
@@ -5008,9 +5404,9 @@ class CslController {
             return;
         }
         if (type === CSL_MESSAGE.SYNC) {
-            if (this.session?.isHost && /^[a-f0-9]{12}$/.test(value.nonce) && cslNow() - (this.syncRequests.get(sender) ?? -Infinity) > 4000) {
+            if (this.session?.isHost && /^[a-f0-9]{12}$/.test(value.nonce) && cslNow() - (this.syncRequests.get(sender) ?? -Infinity) >= 4000) {
                 this.syncRequests.set(sender, cslNow());
-                this.session.snapshot(sender, value.nonce);
+                this.session.sync.snapshot(sender, value.nonce, this.adapter.serverPlayers.has(sender));
             }
             return;
         }
@@ -5058,9 +5454,10 @@ class CslController {
         if (!value.media.every(entry => Array.isArray(entry) && Number.isInteger(entry[0]) && cslValidMedia(entry[1]))) return false;
         if (!cslValidPlayerState(value.players, value.config) || typeof value.paused !== "boolean") return false;
         if (!["starting", "buffering", "guessing", "locking", "collecting", "revealing", "finished"].includes(value.phase)) return false;
+        if ((value.phase === "revealing") !== (value.result !== undefined)) return false;
+        if ((value.phase === "finished") !== (value.ranks !== null)) return false;
         if (value.phase === "collecting" && !cslValidControl(CSL_MESSAGE.COLLECT, value, value.players, value.config)) return false;
         if (value.result !== undefined) {
-            if (value.phase !== "revealing") return false;
             const result = { ...value.result, players: value.players };
             if (!cslValidControl(CSL_MESSAGE.RESULT, result, value.players, value.config)) return false;
         }
@@ -5072,6 +5469,7 @@ class CslController {
     restoreSnapshot({ session, sender, round }, value) {
         if (this.session && this.session.id !== session) return;
         if (!this.session && lobby.isSpectator && value.players.some(player => player.name === selfName)) {
+            this.syncNonce = "";
             if (!this.joiningAsPlayer) {
                 this.joiningAsPlayer = true;
                 socket.sendCommand({ type: "lobby", command: "change to player" });
@@ -5088,7 +5486,7 @@ class CslController {
         }
         this.syncNonce = "";
         this.discovery = null;
-        this.session.restore(value, round);
+        this.session.sync.restore(value, round);
     }
 
     // Recognize host gameplay packets before requesting a fully validated snapshot
@@ -5121,12 +5519,17 @@ class CslController {
     }
 
     // Request fresh state with a nonce that cannot be satisfied by chat history
-    sync() {
+    sync(attempt = 0) {
         const session = this.sessionId();
         if (!session || this.session?.isHost || lobby.soloMode || cslNow() - this.lastSyncSent < 4000) return;
         this.lastSyncSent = cslNow();
         this.syncNonce ||= cslRandom();
-        this.transport.send(session, 0, CSL_MESSAGE.SYNC, { nonce: this.syncNonce }, 1, () => { }, "sync");
+        const nonce = this.syncNonce;
+        this.transport.send(session, 0, CSL_MESSAGE.SYNC, { nonce }, 1, () => { }, "sync");
+        // Retry a lost request or entirely missing snapshot without polling a healthy room
+        if (attempt < 2) this.roomScope.after(CSL.syncDelay, () => {
+            if (this.syncNonce === nonce && this.sessionId() === session) this.sync(attempt + 1);
+        });
     }
 
     // Use AMQ's current lobby state for manual prompts, independently of CSL tracking
@@ -5145,6 +5548,7 @@ class CslController {
     left(name) {
         if (!this.session) return;
         this.syncRequests.delete(name);
+        this.transport.forgetPeer(this.session.id, name);
         this.adapter.serverPlayers.delete(name);
         if (name === this.session.host) {
             sendSystemMessage("Host left; ending custom quiz");
@@ -5155,6 +5559,7 @@ class CslController {
 
     // Route the existing stop hotkey and lobby control through host authority
     stop() {
+        if (this.session?.phase === "stopping") return;
         if (this.session?.isHost) this.transport.cancel(this.session.id);
         this.session?.stop();
     }
