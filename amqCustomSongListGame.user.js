@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Custom Song List Game
 // @namespace    https://github.com/kempanator
-// @version      0.119
+// @version      0.120
 // @description  Play a simulated AMQ solo or multiplayer quiz with a custom song list
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -35,8 +35,7 @@ Some considerations:
   1. The quiz is not real so you do not earn XP
   1. Anisongdb is unavailable during ranked, please prepare some json files in advance
   2. Anime titles that were changed recently in AMQ will be incorrect if anisongdb never updated it
-  3. No automatic volume equalizing
-  4. Keep duplicates in the song list if you want to use any acceptable title for each
+  3. Keep duplicates in the song list if you want to use any acceptable title for each
 */
 
 "use strict";
@@ -143,12 +142,23 @@ const CSL = Object.freeze({
     maxMessageId: 2 ** 20 - 1,
     maxRound: 2 ** 14 - 1,
     maxPlayers: 64,
+    maxRevision: 10000,
     maxBytes: 32768,
     maxAssemblies: 64,
     sendSpacing: 50,
+    ackDelay: 150,
+    prepareRetry: 2500,
+    replayWindow: 16,
+    replayDelay: 1600,
+    watchdogGrace: 4000,
+    quietTime: 30000,
     repairDelay: 1600,
     cacheTime: 90000,
     bufferTime: 12000,
+    volumeFallback: -20,
+    volumeStartupTimeout: 500,
+    volumeLookAhead: 3,
+    volumeLookupTimeout: 2500,
     deliveryGrace: 1200,
     soloAnswerDelay: 500,
     collectTime: 6000,
@@ -174,12 +184,14 @@ const CSL_LOBBY_COMMAND = Object.freeze({
     }
 });
 
-// Avoid repeating verbose field names for every player in chat results and snapshots
-const CSL_PLAYER_FIELDS = ["id", "name", "score", "correctGuesses", "reviveScore", "eliminated", "connected", "activeFrom", "correct", "answer", "time"];
+// Fixed roster indexes identify each participant throughout a quiz
+const CSL_ROSTER_FIELDS = ["id", "name"];
 
 // Keep positional wire records separate from the descriptive objects used by the game
 const CSL_CONFIG_FIELDS = ["totalSongs", "guessTime", "extraGuessTime", "scoreType", "lives", "fastSkip", "fullSongRange", "quizId", "startTime"];
-const CSL_MEDIA_FIELDS = ["audio", "video480", "video720", "sample"];
+const CSL_MEDIA_FIELDS = ["audio", "video480", "video720", "sample", "volume"];
+// Volume slots on the wire follow MP3, 480p, 720p order
+const CSL_MEDIA_QUALITIES = [[0, "audio"], [480, "video480"], [720, "video720"]];
 const CSL_SONG_FIELDS = [
     "animeRomajiName", "animeEnglishName", "altAnimeNames", "altAnimeNamesAnswers",
     "songArtist", "artistInfo", "arrangerInfo", "composerInfo", "songName",
@@ -187,33 +199,35 @@ const CSL_SONG_FIELDS = [
     "annId", "malId", "kitsuId", "aniListId", "animeTags", "animeGenre",
     "rebroadcast", "dub", "annSongId", "audio", "video480", "video720"
 ];
+const CSL_RESULT_FIELDS = CSL_SONG_FIELDS.filter(field => !CSL_MEDIA_FIELDS.includes(field));
 
-// Definition order determines the wire type. Only scores and snapshots carry all player answers.
+// Explicit five-bit message IDs are independent of declaration order
 const CSL_MESSAGES = {
-    BEGIN: { code: "B", fields: ["config", "roster"], host: true },
-    PREPARE: { code: "U", fields: CSL_MEDIA_FIELDS, host: true },
-    READY: { code: "D", fields: ["ok"] },
-    PLAY: { code: "P", fields: ["q"], host: true, sequenced: true, phases: ["starting", "buffering", "revealing", "waiting"] },
-    LOCK: { code: "L", fields: ["q"], host: true, sequenced: true, phases: ["guessing", "waiting"] },
-    COLLECT: { code: "K", fields: ["q", "commits"], host: true, sequenced: true, phases: ["locking", "waiting"] },
-    COMMIT: { code: "A", fields: ["revision", "hash"] },
-    COMMIT_RECEIPT: { code: "J", fields: ["to", "revision"], host: true },
-    REVEAL: { code: "V", fields: ["revision", "answer", "secret"] },
-    REVEAL_RECEIPT: { code: "Z", fields: ["to", "revision"], host: true },
-    RESULT: { code: "R", fields: ["q", "players", "song", "finished"], host: true, sequenced: true, phases: ["collecting", "waiting"], large: true },
-    FINAL: { code: "F", fields: ["q", "ranks"], host: true, sequenced: true, phases: ["revealing", "waiting"] },
-    PAUSE: { code: "T", fields: ["q", "paused"], host: true, sequenced: true },
-    CONNECTION: { code: "E", fields: ["q", "name", "connected"], host: true, sequenced: true },
-    STOP: { code: "X", fields: ["q"], host: true, sequenced: true },
-    ANNOUNCE: { code: "H", fields: ["q", "phase"], host: true },
-    SYNC: { code: "Q", fields: ["nonce"] },
-    SNAPSHOT: { code: "Y", fields: ["to", "nonce", "config", "players", "q", "phase", "media", "result", "commits", "paused", "ranks"], host: true, large: true },
-    REPAIR: { code: "N", fields: ["to", "id", "missing"] },
-    SKIP: { code: "S", fields: ["phase", "enabled", "revision"] }
+    BEGIN: { id: 1, fields: ["config", "roster"], host: true },
+    PREPARE: { id: 2, fields: [...CSL_MEDIA_FIELDS, "targets"], host: true },
+    READY: { id: 3, fields: ["ok"] },
+    PLAY: { id: 4, fields: ["q"], host: true, sequenced: true, phases: ["starting", "buffering", "revealing", "waiting"] },
+    LOCK: { id: 5, fields: ["q"], host: true, sequenced: true, phases: ["guessing", "waiting"] },
+    COLLECT: { id: 6, fields: ["q", "commits"], host: true, sequenced: true, phases: ["locking", "waiting"] },
+    COMMIT: { id: 7, fields: ["revision", "hash"] },
+    COMMIT_ACK: { id: 8, fields: ["revisions"], host: true },
+    REVEAL: { id: 9, fields: ["revision", "answer", "secret"] },
+    REVEAL_ACK: { id: 10, fields: ["verified"], host: true },
+    RESULT: { id: 11, fields: ["q", "players", "song", "finished"], host: true, sequenced: true, phases: ["collecting", "waiting"], large: true },
+    FINAL: { id: 12, fields: ["q", "places"], host: true, sequenced: true, phases: ["revealing", "waiting"] },
+    PAUSE: { id: 13, fields: ["q", "paused"], host: true, sequenced: true },
+    CONNECTION: { id: 14, fields: ["q", "index", "connected", "activeFrom"], host: true, sequenced: true },
+    STOP: { id: 15, fields: ["q"], host: true, sequenced: true },
+    ANNOUNCE: { id: 16, fields: ["q", "phase"], host: true },
+    SYNC: { id: 17, fields: ["nonce"] },
+    SNAPSHOT: { id: 18, fields: ["to", "nonce", "config", "players", "q", "phase", "media", "result", "commits", "paused", "ranks"], host: true, large: true },
+    REPAIR: { id: 19, fields: ["to", "id", "missing"] },
+    SKIP: { id: 20, fields: ["phase", "enabled", "revision"] },
+    REPLAY: { id: 21, fields: ["first", "last"] },
+    PING: { id: 22, fields: ["q"] }
 };
-const CSL_WIRE_TYPES = Object.values(CSL_MESSAGES).map(message => message.code).join("");
-const CSL_MESSAGE = Object.freeze(Object.fromEntries(Object.entries(CSL_MESSAGES).map(([name, message]) => [name, message.code])));
-const CSL_PROTOCOL = Object.fromEntries(Object.values(CSL_MESSAGES).map(message => [message.code, message]));
+const CSL_MESSAGE = Object.freeze(Object.fromEntries(Object.entries(CSL_MESSAGES).map(([name, message]) => [name, message.id])));
+const CSL_PROTOCOL = Object.fromEntries(Object.values(CSL_MESSAGES).map(message => [message.id, message]));
 const chatCodec = createChatCodec();
 
 // Initialize once AMQ finishes loading
@@ -276,44 +290,122 @@ function cslUnpackRecord(fields, row) {
     return Object.fromEntries(fields.map((field, index) => [field, row[index]]));
 }
 
-// Compact chat records without changing the objects consumed by session logic
-function cslPack(type, value) {
-    const packed = { ...value };
-    if (packed.config) packed.config = cslPackRecord(CSL_CONFIG_FIELDS, packed.config);
-    if (packed.roster) packed.roster = packed.roster.map(player => [player.id, player.name]);
-    if (packed.players) packed.players = packed.players.map(player => cslPackRecord(CSL_PLAYER_FIELDS, player));
-    if (packed.song) packed.song = cslPackRecord(CSL_SONG_FIELDS, packed.song);
-    if (packed.ranks) packed.ranks = packed.ranks.map(rank => [rank.id, rank.place]);
-    if (packed.media) packed.media = packed.media.map(([round, media]) => [round, cslPackRecord(CSL_MEDIA_FIELDS, media)]);
-    if (packed.result) packed.result = [cslPackRecord(CSL_SONG_FIELDS, packed.result.song), packed.result.finished];
-    if (type === CSL_MESSAGE.READY) return packed.ok ? 1 : 0;
-    const fields = CSL_PROTOCOL[type]?.fields;
-    if (fields.length === 1) return packed[fields[0]];
-    return cslPackRecord(fields, packed);
+// Two bytes per roster slot keep even 64 maximum revisions in a single chat frame
+function cslPackRevisions(revisions) {
+    return btoa(revisions.map(revision => String.fromCharCode(revision >> 8, revision & 255)).join(""));
 }
 
-// Expand wire records before discovery, validation, scoring, or AMQ presentation
+// Reject partial revisions and indexes outside the supported answer range
+function cslUnpackRevisions(encoded) {
+    if (typeof encoded !== "string" || encoded.length > 172 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4) return null;
+    const bytes = atob(encoded);
+    if (bytes.length % 2 || bytes.length > CSL.maxPlayers * 2) return null;
+    const revisions = [];
+    for (let i = 0; i < bytes.length; i += 2) {
+        const revision = bytes.charCodeAt(i) * 256 + bytes.charCodeAt(i + 1);
+        if (revision > CSL.maxRevision) return null;
+        revisions.push(revision);
+    }
+    return revisions;
+}
+
+// Share identical answers, pack status flags and store elapsed time in milliseconds
+function cslPackPlayers(players, withRoster) {
+    const answers = new Map();
+    const rows = players.map(player => {
+        const flags = Number(player.connected) + (player.correct ? 2 : 0);
+        const row = [player.score, player.correctGuesses, player.reviveScore, player.eliminated, player.activeFrom, flags];
+        if (player.answer !== undefined) {
+            if (!answers.has(player.answer)) answers.set(player.answer, answers.size);
+            row.push(answers.get(player.answer), Math.round(player.time * 1000));
+        }
+        if (withRoster) row.push(player.id, player.name);
+        return row;
+    });
+    return [[...answers.keys()], rows];
+}
+
+// Restore the scoreboard while leaving result identities to the session's fixed roster
+function cslUnpackPlayers(data, withRoster, withAnswers) {
+    if (!Array.isArray(data) || data.length !== 2) return null;
+    const [answers, rows] = data;
+    if (!Array.isArray(rows) || !rows.length || rows.length > CSL.maxPlayers) return null;
+    if (!Array.isArray(answers) || answers.length > rows.length || !answers.every(answer => typeof answer === "string" && answer.length <= 512)) return null;
+    const players = [];
+    for (const row of rows) {
+        if (!Array.isArray(row) || row.length !== 6 + (withAnswers ? 2 : 0) + (withRoster ? 2 : 0)) return null;
+        const [score, correctGuesses, reviveScore, eliminated, activeFrom, flags, index, ms] = row;
+        if (!Number.isInteger(flags) || flags < 0 || flags > (withAnswers ? 3 : 1)) return null;
+        const player = { score, correctGuesses, reviveScore, eliminated, activeFrom, connected: Boolean(flags & 1) };
+        if (withAnswers) {
+            if (!Number.isInteger(index) || index < 0 || index >= answers.length || !Number.isInteger(ms)) return null;
+            Object.assign(player, { correct: Boolean(flags & 2), answer: answers[index], time: ms / 1000 });
+        }
+        if (withRoster) Object.assign(player, { id: row.at(-2), name: row.at(-1) });
+        players.push(player);
+    }
+    return players;
+}
+
+// Encode finishing places in roster order, independent of AMQ's player IDs
+function cslPackPlaces(players, ranks) {
+    const places = new Map(ranks.map(rank => [rank.id, rank.place]));
+    return players.map(player => places.get(player.id));
+}
+
+// Rebuild the ordered standings expected by the native results view
+function cslUnpackPlaces(players, places) {
+    if (!Array.isArray(places) || places.length !== players.length) return null;
+    if (!places.every(place => Number.isInteger(place) && place >= 1 && place <= players.length)) return null;
+    return players.map(({ id }, index) => ({ id, place: places[index] })).sort((a, b) => a.place - b.place || a.id - b.id);
+}
+
+// Compact chat records without changing the objects consumed by game presentation
+function cslPack(type, value) {
+    if (type === CSL_MESSAGE.READY) return value.ok ? 1 : 0;
+    if (type === CSL_MESSAGE.COMMIT_ACK) return cslPackRevisions(value.revisions);
+    const packed = { ...value };
+    if (value.config) packed.config = cslPackRecord(CSL_CONFIG_FIELDS, value.config);
+    if (value.roster) packed.roster = value.roster.map(player => cslPackRecord(CSL_ROSTER_FIELDS, player));
+    if (value.players) packed.players = cslPackPlayers(value.players, type === CSL_MESSAGE.SNAPSHOT);
+    if (value.song) packed.song = cslPackRecord(CSL_RESULT_FIELDS, value.song);
+    if (value.ranks) packed.ranks = cslPackPlaces(value.players, value.ranks);
+    if (value.media) packed.media = value.media.map(([round, media]) => [round, cslPackRecord(CSL_MEDIA_FIELDS, media)]);
+    if (value.result) packed.result = [cslPackRecord(CSL_SONG_FIELDS, value.result.song), value.result.finished];
+    if (value.commits) packed.commits = cslPackRevisions(value.commits);
+    const fields = CSL_PROTOCOL[type].fields;
+    return fields.length === 1 ? packed[fields[0]] : cslPackRecord(fields, packed);
+}
+
+// Validate positional records before discovery, scoring or AMQ presentation
 function cslUnpack(type, value) {
     const fields = CSL_PROTOCOL[type]?.fields;
     if (!fields) return null;
     if (type === CSL_MESSAGE.READY) return value === 0 || value === 1 ? { ok: value === 1 } : null;
+    if (type === CSL_MESSAGE.COMMIT_ACK) {
+        const revisions = cslUnpackRevisions(value);
+        return revisions && { revisions };
+    }
     const unpacked = fields.length === 1 ? { [fields[0]]: value } : cslUnpackRecord(fields, value);
     if (!unpacked) return null;
     if (unpacked.config !== undefined) unpacked.config = cslUnpackRecord(CSL_CONFIG_FIELDS, unpacked.config);
-    const records = [
-        ["roster", ["id", "name"]],
-        ["players", CSL_PLAYER_FIELDS],
-        ["ranks", ["id", "place"]]
-    ];
-    for (const [field, recordFields] of records) {
-        if (unpacked[field] === undefined || unpacked[field] === null) continue;
-        if (!Array.isArray(unpacked[field])) return null;
-        unpacked[field] = unpacked[field].map(row => cslUnpackRecord(recordFields, row));
-        if (unpacked[field].includes(null)) return null;
+    if (type === CSL_MESSAGE.PREPARE && unpacked.targets === null) delete unpacked.targets;
+    if (type === CSL_MESSAGE.BEGIN) {
+        if (!Array.isArray(unpacked.roster) || unpacked.roster.length > CSL.maxPlayers) return null;
+        unpacked.roster = unpacked.roster.map(row => cslUnpackRecord(CSL_ROSTER_FIELDS, row));
+        if (unpacked.roster.includes(null)) return null;
     }
-    if (unpacked.song !== undefined) unpacked.song = cslUnpackRecord(CSL_SONG_FIELDS, unpacked.song);
-    if (unpacked.media !== undefined) {
-        if (!Array.isArray(unpacked.media)) return null;
+    if (type === CSL_MESSAGE.RESULT || type === CSL_MESSAGE.SNAPSHOT) {
+        unpacked.players = cslUnpackPlayers(unpacked.players, type === CSL_MESSAGE.SNAPSHOT, type === CSL_MESSAGE.RESULT || Boolean(unpacked.result));
+        if (!unpacked.players) return null;
+    }
+    if (type === CSL_MESSAGE.RESULT) unpacked.song = cslUnpackRecord(CSL_RESULT_FIELDS, unpacked.song);
+    if (unpacked.commits != null) {
+        unpacked.commits = cslUnpackRevisions(unpacked.commits);
+        if (!unpacked.commits) return null;
+    }
+    if (type === CSL_MESSAGE.SNAPSHOT) {
+        if (!Array.isArray(unpacked.media) || unpacked.media.length > 2) return null;
         const media = [];
         for (const row of unpacked.media) {
             if (!Array.isArray(row) || row.length !== 2) return null;
@@ -322,13 +414,15 @@ function cslUnpack(type, value) {
             media.push([row[0], item]);
         }
         unpacked.media = media;
-    }
-    if (type === CSL_MESSAGE.SNAPSHOT) {
         if (unpacked.result === null) delete unpacked.result;
         else {
             unpacked.result = cslUnpackRecord(["song", "finished"], unpacked.result);
             if (!unpacked.result) return null;
             unpacked.result.song = cslUnpackRecord(CSL_SONG_FIELDS, unpacked.result.song);
+        }
+        if (unpacked.ranks !== null) {
+            unpacked.ranks = cslUnpackPlaces(unpacked.players, unpacked.ranks);
+            if (!unpacked.ranks) return null;
         }
         if (unpacked.commits === null) delete unpacked.commits;
     }
@@ -508,15 +602,14 @@ function cslDecode(text, maxBytes = CSL.maxBytes) {
 
 // Pack a 60-bit header as two exact 30-bit integers without losing numeric precision
 function cslFrameHeader(session, id, round, type, fragmented) {
-    const typeIndex = CSL_WIRE_TYPES.indexOf(type);
-    if (typeIndex < 0) throw new Error("Invalid CSL message type");
+    if (!Number.isInteger(type) || !CSL_PROTOCOL[type]) throw new Error("Invalid CSL message type");
     if (!Number.isInteger(id) || id < 1 || id > CSL.maxMessageId) throw new Error("Invalid CSL message ID");
     if (!Number.isInteger(round) || round < 0 || round > CSL.maxRound) throw new Error("Invalid CSL round");
     const bytes = atob(session.replaceAll("-", "+").replaceAll("_", "/"));
     const sessionValue = bytes.charCodeAt(0) * 65536 + bytes.charCodeAt(1) * 256 + bytes.charCodeAt(2);
     // Split the round across the spare 10 and 4 bits beside the session and message IDs
     const sessionWord = sessionValue * 1024 + Math.floor(round / 16);
-    const messageWord = id * 1024 + (round % 16) * 64 + typeIndex * 2 + Number(fragmented);
+    const messageWord = id * 1024 + (round % 16) * 64 + type * 2 + Number(fragmented);
     return CSL.prefix + chatCodec.encodeInteger(sessionWord, 2) + chatCodec.encodeInteger(messageWord, 2);
 }
 
@@ -530,9 +623,9 @@ function cslParseFrame(text) {
     const session = cslSessionId(Math.floor(sessionWord / 1024));
     const id = Math.floor(messageWord / 1024);
     const round = (sessionWord % 1024) * 16 + Math.floor(messageWord / 64) % 16;
-    const type = CSL_WIRE_TYPES[Math.floor(messageWord / 2) % 32];
+    const type = Math.floor(messageWord / 2) % 32;
     const fragmented = Boolean(messageWord % 2);
-    if (id < 1 || !type) return null;
+    if (id < 1 || !CSL_PROTOCOL[type]) return null;
     const large = CSL_PROTOCOL[type].large;
     const limit = large ? CSL.maxResultFragments : CSL.maxFragments;
     const headerLength = fragmented ? (large ? 10 : 9) : 8;
@@ -563,9 +656,9 @@ function cslSessionId(value = crypto.getRandomValues(new Uint32Array(1))[0] & CS
     return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_");
 }
 
-// Bind an answer commitment to its exact session, round, revision, and secret
-async function cslCommitment(session, round, revision, answer, secret) {
-    const data = new TextEncoder().encode(JSON.stringify([session, round, revision, answer, secret]));
+// Bind an answer commitment to its exact session, round, roster index, revision, and secret
+async function cslCommitment(session, round, index, revision, answer, secret) {
+    const data = new TextEncoder().encode(JSON.stringify([session, round, index, revision, answer, secret]));
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
     return btoa(Array.from(hash, byte => String.fromCharCode(byte)).join("")).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
@@ -639,7 +732,18 @@ function cslStandings(players, scoreType) {
 
 // Validate playback records from chat without trusting arbitrary object shapes
 function cslValidMedia(value) {
-    return value && Number.isInteger(value.sample) && value.sample >= 0 && value.sample <= 100 && cslValidMediaLinks(value);
+    if (!value || !Number.isInteger(value.sample) || value.sample < 0 || value.sample > 100 || !cslValidMediaLinks(value)) return false;
+    if (value.volume == null) return true;
+    if (!Array.isArray(value.volume) || value.volume.length !== CSL_MEDIA_QUALITIES.length) return false;
+    return CSL_MEDIA_QUALITIES.every(([, field], index) => {
+        const level = value.volume[index];
+        return level === null || (Boolean(value[field]) && cslValidFileVolume(level));
+    });
+}
+
+// AMQ's equalizer uses finite negative decibel measurements
+function cslValidFileVolume(level) {
+    return Number.isFinite(level) && level < 0;
 }
 
 // Require at least one usable media link and reject unsafe optional qualities too
@@ -677,24 +781,18 @@ function cslValidConfig(value) {
 }
 
 // Validate authoritative state before sequence advancement or AMQ presentation
-function cslValidControl(type, value, players, config) {
+function cslValidControl(type, value, players, config, waiting = false) {
     if (type === CSL_MESSAGE.PAUSE) return typeof value.paused === "boolean";
-    if (type === CSL_MESSAGE.CONNECTION) return players.some(player => player.name === value.name) && typeof value.connected === "boolean";
+    if (type === CSL_MESSAGE.CONNECTION) {
+        return Number.isInteger(value.index) && value.index >= 0 && value.index < players.length
+            && typeof value.connected === "boolean" && Number.isInteger(value.activeFrom)
+            && value.activeFrom >= 1 && value.activeFrom <= config.totalSongs + 1;
+    }
     if (type === CSL_MESSAGE.COLLECT) {
-        if (!Array.isArray(value.commits) || value.commits.length > players.length) return false;
-        return value.commits.every(entry => {
-            if (!Array.isArray(entry)) return false;
-            return players.some(player => player.name === entry[0]) && Number.isInteger(entry[1]);
-        });
+        return Array.isArray(value.commits) && value.commits.length === players.length
+            && value.commits.every(revision => Number.isInteger(revision) && revision >= 0 && revision <= CSL.maxRevision);
     }
-    if (type === CSL_MESSAGE.FINAL) {
-        if (!Array.isArray(value.ranks) || value.ranks.length !== players.length) return false;
-        if (new Set(value.ranks.map(rank => rank.id)).size !== players.length) return false;
-        return value.ranks.every(rank => {
-            if (!players.some(player => player.id === rank.id)) return false;
-            return Number.isInteger(rank.place) && rank.place > 0 && rank.place <= players.length;
-        });
-    }
+    if (type === CSL_MESSAGE.FINAL) return Boolean(cslUnpackPlaces(players, value.places));
     if (type !== CSL_MESSAGE.RESULT) return true;
     if (!Array.isArray(value.players) || value.players.length !== players.length) return false;
     if (new Set(value.players.map(player => player.id)).size !== players.length) return false;
@@ -704,15 +802,15 @@ function cslValidControl(type, value, players, config) {
         if (typeof player.correct !== "boolean" || typeof player.answer !== "string" || player.answer.length > 512) return false;
         return Number.isFinite(player.time) && player.time >= 0 && player.time <= config.guessTime + config.extraGuessTime;
     });
-    return validResults && typeof value.finished === "boolean" && cslValidSong(value.song);
+    return validResults && typeof value.finished === "boolean" && cslValidSong(value.song, !waiting);
 }
 
 // Require the normalized fields consumed by AMQ's song-info presentation
-function cslValidSong(song) {
+function cslValidSong(song, requireMedia = true) {
     if (!song) return song;
     const textFields = ["animeRomajiName", "animeEnglishName", "songName", "songArtist"];
     if (!textFields.every(key => typeof song[key] === "string")) return false;
-    if (!cslValidMediaLinks(song)) return false;
+    if (requireMedia && !cslValidMediaLinks(song)) return false;
     const listFields = ["altAnimeNames", "altAnimeNamesAnswers", "animeTags", "animeGenre"];
     if (!listFields.every(key => Array.isArray(song[key]) && song[key].every(value => typeof value === "string"))) return false;
     if (![1, 2, 3].includes(song.songType) || typeof song.animeType !== "string") return false;
@@ -1274,8 +1372,8 @@ function createCslSettingsModal() {
                             </div>
                             <div class="cslgActionRow">
                                 <strong id="cslgSongListCount">Songs: 0</strong>
-                                <button id="cslgSongListMergeAllButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Add all to merged</button>
-                                <button id="cslgClearSongListButton" class="btn btn-default btn-sm cslgPush" type="button"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
+                                <button id="cslgSongListMergeAllButton" class="btn btn-default btn-sm cslgPush" type="button" title="Add all songs to the merged list"><i class="fa fa-plus" aria-hidden="true"></i> Merge</button>
+                                <button id="cslgClearSongListButton" class="btn btn-default btn-sm" type="button" title="Clear the current song list"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
                             </div>
                             <div class="cslgTableScroll">
                                 <table id="cslgSongListTable" class="amqScriptStripedTable cslgPlaylistTable">
@@ -2952,7 +3050,10 @@ function formatSongType(type, number) {
 }
 
 // VideoInfo payload for quiz next video info (guessMode required by MoeVideoPlayer.updatePlayMode)
-function createCslVideoInfo(audio, video480, video720) {
+function createCslVideoInfo(media) {
+    const { audio, video480, video720, volume } = media;
+    const levels = Object.fromEntries(CSL_MEDIA_QUALITIES.map(([quality], index) =>
+        [quality, volume?.[index] ?? CSL.volumeFallback]));
     return {
         id: null,
         encrypted: false,
@@ -2960,13 +3061,7 @@ function createCslVideoInfo(audio, video480, video720) {
         videoMap: {
             catbox: createCatboxLinkObject(audio, video480, video720)
         },
-        videoVolumeMap: {
-            catbox: {
-                "0": -20,
-                "480": -20,
-                "720": -20
-            }
-        }
+        videoVolumeMap: { catbox: levels }
     };
 }
 
@@ -3926,11 +4021,120 @@ class CslScope {
     }
 }
 
+// Look up AMQ file volumes ahead of playback without waiting at round transitions
+class CslVolumeLookup {
+    constructor(cache, clock = globalThis) {
+        this.cache = cache;
+        this.clock = clock;
+        this.completed = new Set();
+        this.timedOut = new Set();
+        this.listener = new Listener("get song extended info", payload => this.receive(payload));
+    }
+
+    // Keep the queue limited to the next few songs in the selected plan
+    prefetch(songs) {
+        this.upcoming = songs;
+        this.requestNext();
+    }
+
+    // Match each format independently, sharing measurements only across identical AMQ files
+    get(song) {
+        const levels = CSL_MEDIA_QUALITIES.map(([, field]) =>
+            song[field] ? this.cache.get(cslPlaylistMediaKey(song[field])) ?? null : null);
+        return levels.some(level => level !== null) ? levels : null;
+    }
+
+    // Take a fixed copy for playback and exclude this occurrence from future retries
+    take(song) {
+        this.upcoming = this.upcoming.filter(entry => entry !== song);
+        return this.get(song);
+    }
+
+    // Only the first song may wait for its own pending measurement
+    waitForFirst(song, remaining, ready) {
+        if (this.pending !== song || remaining <= 0) return ready();
+        this.onReady = ready;
+        this.startupTimer = this.clock.setTimeout(() => this.releaseStartup(), remaining);
+    }
+
+    // Start buffering exactly once on a reply or when the startup budget expires
+    releaseStartup() {
+        if (!this.onReady) return;
+        this.clock.clearTimeout(this.startupTimer);
+        const ready = this.onReady;
+        this.onReady = null;
+        ready();
+    }
+
+    // AMQ returns one preview measurement. Prefer fresh lookups over a second attempt
+    requestNext() {
+        if (this.pending) return;
+        const eligible = this.upcoming.filter(song => {
+            if (!song.annSongId || this.completed.has(song.annSongId)) return false;
+            const keys = CSL_MEDIA_QUALITIES.map(([, field]) => song[field] && cslPlaylistMediaKey(song[field]));
+            const preview = keys.findLast(key => key?.startsWith("amq:"));
+            return preview && !this.cache.has(preview);
+        });
+        const song = eligible.find(entry => !this.timedOut.has(entry.annSongId)) ?? eligible[0];
+        if (!song) return;
+        const { annSongId } = song;
+        this.pending = song;
+        this.listener.bindListener();
+        this.timeout = this.clock.setTimeout(() => {
+            console.debug("CSL volume lookup timed out", annSongId);
+            this.finishRequest(true);
+        }, CSL.volumeLookupTimeout);
+        try {
+            socket.sendCommand({ type: "library", command: "get song extended info", data: { annSongId, includeFileNames: true } });
+        }
+        catch (error) {
+            console.debug("CSL volume lookup failed", annSongId, error);
+            this.finishRequest();
+        }
+    }
+
+    // Match the preview's measurement to its file before caching it
+    receive(payload) {
+        if (!this.pending || payload?.annSongId !== this.pending.annSongId) return;
+        if (cslValidFileVolume(payload.meanVolume)) {
+            const qualities = Object.keys(payload.fileNameMap ?? {}).map(Number).filter(Number.isFinite);
+            const preview = qualities.length ? payload.fileNameMap[Math.max(...qualities)] : payload.fileName;
+            const file = cslMedia(preview);
+            if (file) {
+                const key = cslPlaylistMediaKey(file);
+                if (key.startsWith("amq:")) this.cache.set(key, payload.meanVolume);
+            }
+        }
+        this.finishRequest();
+    }
+
+    // Retry a timeout once, but treat a reply without a measurement as conclusive
+    finishRequest(timedOut = false) {
+        this.clock.clearTimeout(this.timeout);
+        const { annSongId } = this.pending;
+        if (timedOut && !this.timedOut.has(annSongId)) this.timedOut.add(annSongId);
+        else this.completed.add(annSongId);
+        this.pending = null;
+        this.releaseStartup();
+        this.requestNext();
+    }
+
+    // Discard queued work and detach the listener when the quiz stops
+    close() {
+        this.clock.clearTimeout(this.timeout);
+        this.clock.clearTimeout(this.startupTimer);
+        this.onReady = null;
+        this.pending = null;
+        this.upcoming = [];
+        this.listener.unbindListener();
+    }
+}
+
 // Carry bounded, repairable logical messages over AMQ's existing room chat
 class CslTransport {
     // Inject chat delivery and scheduling rather than depending on AMQ globals
-    constructor({ name, send, receive, allow, warning, canSend = () => true, clock = globalThis, now = cslNow, spacing = CSL.sendSpacing }) {
-        Object.assign(this, { name, sendFrame: send, receiveMessage: receive, allow, warning, canSend, clock, now, spacing });
+    constructor({ name, send, receive, allow, warning, progress = () => {}, canSend = () => true, clock = globalThis, now = cslNow, spacing = CSL.sendSpacing }) {
+        Object.assign(this, { name, sendFrame: send, receiveMessage: receive, allow, warning, progress, canSend, clock, now, spacing });
         this.scope = new CslScope(clock);
         this.queue = [];
         this.cache = new Map();
@@ -3969,12 +4173,16 @@ class CslTransport {
         const id = this.serial;
         const frames = this.frames(session, id, round, type, value);
         if (replaceKey) this.queue = this.queue.filter(item => item.replaceKey !== replaceKey);
+        if (type === CSL_MESSAGE.COLLECT || type === CSL_MESSAGE.RESULT) {
+            const stale = type === CSL_MESSAGE.COLLECT ? CSL_MESSAGE.COMMIT_ACK : CSL_MESSAGE.REVEAL_ACK;
+            this.queue = this.queue.filter(item => item.type !== stale || item.session !== session || item.round !== round);
+        }
         if (this.queue.length + frames.length > 2048) throw new Error("CSL chat queue is full");
         this.cache.set(`${session}:${id}`, { frames, type, time: this.now() });
         if (this.cache.size > 256) this.cache.delete(this.cache.keys().next().value);
         frames.forEach((frame, index) => {
             this.queue.push({
-                session, type, frame, priority, replaceKey,
+                session, round, type, frame, priority, replaceKey,
                 done: index === frames.length - 1 ? done : null
             });
         });
@@ -4030,6 +4238,7 @@ class CslTransport {
         if (!entry.parts.has(index)) {
             entry.progress = this.now();
             entry.repair = 0;
+            if (count > 1) this.progress(envelope);
         }
         entry.parts.set(index, fragment);
         if (entry.parts.size !== count) return;
@@ -4131,6 +4340,8 @@ class CslAnswers {
         this.revealAckRevision = 0;
         this.sealed = false;
         this.frozen = false;
+        this.cutoff = Infinity;
+        this.pendingAck = false;
     }
 
     // Freeze local input once, allowing AMQ's normal auto-submit handler to run
@@ -4146,7 +4357,8 @@ class CslAnswers {
     // Measure submission time within the current round's guess window
     answerTime() {
         const session = this.session;
-        return Math.max(0, Math.min((session.now() - this.started) / 1000, session.config.guessTime + session.config.extraGuessTime));
+        const elapsed = Math.round(session.now() - this.started) / 1000;
+        return Math.max(0, Math.min(elapsed, session.config.guessTime + session.config.extraGuessTime));
     }
 
     // Store solo answers directly and commit multiplayer answers for later reveal
@@ -4170,7 +4382,7 @@ class CslAnswers {
         const secret = cslRandom(12);
         const record = { revision, answer, secret };
         this.localAnswers.set(revision, record);
-        const hash = await cslCommitment(session.id, round, revision, answer, secret);
+        const hash = await cslCommitment(session.id, round, session.players.indexOf(player), revision, answer, secret);
         if (session.current.answers !== this || revision !== this.revision || !["guessing", "locking"].includes(session.phase)) return false;
         record.hash = hash;
         this.retryCommit(record, round);
@@ -4190,7 +4402,7 @@ class CslAnswers {
     retryReveal(record, round, attempt = 0) {
         const session = this.session;
         if (session.current.answers !== this || session.phase !== "collecting") return;
-        if (this.revealAckRevision >= record.revision || attempt >= 3) return;
+        if (this.resultStarted || this.revealAckRevision >= record.revision || attempt >= 3) return;
         session.send(CSL_MESSAGE.REVEAL, { revision: record.revision, answer: record.answer, secret: record.secret }, round, 0);
         session.current.scope.after(1000, () => this.retryReveal(record, round, attempt + 1));
     }
@@ -4206,14 +4418,14 @@ class CslAnswers {
         const round = session.round;
         if (!player || !commit || commit.revision !== value.revision) return;
         if (this.verified[player.id]) {
-            session.send(CSL_MESSAGE.REVEAL_RECEIPT, { to: sender, revision: value.revision }, round, 0);
+            this.scheduleAck();
             return;
         }
-        const hash = await cslCommitment(session.id, round, value.revision, value.answer, value.secret);
+        const hash = await cslCommitment(session.id, round, session.players.indexOf(player), value.revision, value.answer, value.secret);
         if (session.current.answers !== this || session.phase !== "collecting" || session.current.transitionPending || hash !== commit.hash) return;
         this.verified[player.id] = { answer: value.answer, time: commit.time };
-        session.send(CSL_MESSAGE.REVEAL_RECEIPT, { to: sender, revision: value.revision }, round, 0);
         if (!this.missingReveals().length) session.finishRound();
+        else this.scheduleAck();
     }
 
     // Resolve commitments still awaiting their matching answer reveal
@@ -4229,45 +4441,81 @@ class CslAnswers {
     receiveCommit(sender, player, round, value) {
         const session = this.session;
         if (!player || !player.connected || player.activeFrom > round || round !== session.round) return;
-        if (this.sealed || !["guessing", "locking"].includes(session.phase)) return;
-        if (!Number.isInteger(value.revision) || value.revision <= 0 || value.revision > 10000) return;
+        if (this.sealed || !["guessing", "locking"].includes(session.phase) || session.now() >= this.cutoff) return;
+        if (!Number.isInteger(value.revision) || value.revision <= 0 || value.revision > CSL.maxRevision) return;
         if (!/^[A-Za-z0-9_-]{43}$/.test(value.hash)) return;
 
         const previous = this.commits.get(sender);
         const newer = !previous || previous.revision < value.revision;
         const identical = previous && previous.revision === value.revision && previous.hash === value.hash;
-        if (session.isHost && (newer || identical)) {
-            session.send(CSL_MESSAGE.COMMIT_RECEIPT, { to: sender, revision: value.revision }, round, 0, () => { }, `receipt:${sender}`);
-        }
+        if (session.isHost && (newer || identical)) this.scheduleAck();
         if (previous && previous.revision >= value.revision) return;
         const time = this.answerTime();
         this.commits.set(sender, { revision: value.revision, hash: value.hash, time });
         session.hooks.answered(session, player.id, time);
     }
 
+    // Read the latest accepted revision in each fixed roster slot
+    revisions() {
+        return this.session.players.map(player => this.commits.get(player.name)?.revision ?? 0);
+    }
+
+    // Start a fixed batching window on the first change, including an identical retry
+    scheduleAck() {
+        const session = this.session;
+        if (this.pendingAck || session.current.transitionPending) return;
+        this.pendingAck = true;
+        session.current.scope.after(CSL.ackDelay, () => {
+            this.pendingAck = false;
+            if (!this.sealed && ["guessing", "locking"].includes(session.phase)) {
+                session.send(CSL_MESSAGE.COMMIT_ACK, { revisions: this.revisions() }, session.round, 1, () => {}, "commitAck");
+            }
+            else if (session.phase === "collecting" && !session.current.transitionPending) {
+                const verified = Array(Math.ceil(session.players.length / 8)).fill(0);
+                session.players.forEach((player, index) => {
+                    if (this.verified[player.id]) verified[index >> 3] |= 1 << (index & 7);
+                });
+                session.send(CSL_MESSAGE.REVEAL_ACK, { verified }, session.round, 1, () => {}, "revealAck");
+            }
+        });
+    }
+
     // Close the commitment window before COLLECT can wait in the chat queue
     seal() {
         this.sealed = true;
-        this.accepted = [...this.commits].map(([name, commit]) => [name, commit.revision]);
+        this.accepted = this.revisions();
         return this.accepted;
     }
 
-    // Reveal the revision accepted by the host, even if a later edit was too late
+    // Reveal exactly the revision the host accepted, even if a later edit was too late
     collect(commits) {
-        const accepted = commits.find(([name]) => name === this.session.name);
-        if (accepted) {
-            const answer = this.localAnswers.get(accepted[1]);
+        const index = this.session.players.indexOf(this.session.self);
+        const revision = commits[index];
+        if (revision) {
+            this.acceptedRevision = revision;
+            this.ackRevision = Math.max(this.ackRevision, revision);
+            const answer = this.localAnswers.get(revision);
             if (answer) this.retryReveal(answer, this.session.round);
             else this.session.hooks.warning("Your accepted answer could not be recovered");
         }
         else if (this.revision) this.session.hooks.warning("Your answer did not reach the host before guessing closed");
     }
 
-    // Stop retries only for a receipt addressed to this participant
+    // Cumulative updates cannot undo an acknowledgment when delivered out of order
     acknowledge(type, value) {
-        if (value.to !== this.session.name || !this.localAnswers.has(value.revision)) return;
-        if (type === CSL_MESSAGE.COMMIT_RECEIPT) this.ackRevision = Math.max(this.ackRevision, value.revision);
-        else this.revealAckRevision = Math.max(this.revealAckRevision, value.revision);
+        const players = this.session.players;
+        const index = players.indexOf(this.session.self);
+        if (index < 0) return;
+        if (type === CSL_MESSAGE.COMMIT_ACK) {
+            if (value.revisions.length !== players.length) return;
+            const revision = value.revisions[index];
+            if (this.localAnswers.has(revision)) this.ackRevision = Math.max(this.ackRevision, revision);
+        }
+        else if (this.acceptedRevision && Array.isArray(value.verified) && value.verified.length === Math.ceil(players.length / 8)
+            && value.verified.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+            && (value.verified[index >> 3] & (1 << (index & 7)))) {
+            this.revealAckRevision = this.acceptedRevision;
+        }
     }
 }
 
@@ -4309,6 +4557,115 @@ class CslSessionSync {
         this.session = session;
         this.lastSync = -Infinity;
         this.waitUntilRound = 1;
+        this.pending = new Map();
+        this.watch = new CslScope(session.clock);
+        this.lastHost = session.now();
+        this.lastPing = -Infinity;
+        this.lastTransfer = -Infinity;
+    }
+
+    // Only fresh host traffic proves liveness. Partial results also extend the transfer deadline
+    heard(type, round) {
+        this.lastHost = this.session.now();
+        if (type === CSL_MESSAGE.RESULT || type === CSL_MESSAGE.SNAPSHOT) this.lastTransfer = this.lastHost;
+        // Once scoring has begun, resending reveals cannot affect the result
+        if (type === CSL_MESSAGE.RESULT && round === this.session.round) this.session.current.answers.resultStarted = true;
+    }
+
+    // Check for a stalled phase and probe prolonged silence, including indefinite pauses
+    arm() {
+        const session = this.session;
+        this.watch.close();
+        this.watch = new CslScope(session.clock);
+        if (session.isHost || ["closed", "finished", "stopping"].includes(session.phase)) return;
+        const guess = (session.config.guessTime + session.config.extraGuessTime) * 1000;
+        const reveal = session.config.fastSkip ? CSL.fastRevealTime : CSL.revealTime;
+        const deadlines = {
+            starting: CSL.bufferTime,
+            guessing: Math.max(0, session.current.answers.started + guess - session.now()),
+            locking: CSL.deliveryGrace,
+            collecting: CSL.collectTime,
+            revealing: session.paused && !session.current.result?.finished ? Infinity : reveal + CSL.bufferTime,
+            waiting: session.paused ? Infinity : guess + CSL.collectTime + reveal + CSL.bufferTime
+        };
+        const deadline = session.now() + deadlines[session.phase] + CSL.watchdogGrace;
+        const watch = this.watch;
+        let probeAt = 0;
+        const check = () => {
+            const now = session.now();
+            const expires = Math.max(deadline, this.lastTransfer + CSL.watchdogGrace);
+            if (now >= expires || (probeAt && this.lastHost < probeAt && now - probeAt >= CSL.watchdogGrace)) {
+                this.synchronize();
+                watch.after(CSL.syncDelay, check);
+                return;
+            }
+            const quiet = now - this.lastHost;
+            if (quiet >= CSL.quietTime) {
+                if (this.lastPing <= now - CSL.watchdogGrace) session.send(CSL_MESSAGE.PING, { q: session.applied });
+                probeAt = now;
+                watch.after(CSL.watchdogGrace, check);
+            }
+            else {
+                probeAt = 0;
+                watch.after(Math.min(expires - now, CSL.quietTime - quiet + Math.random() * 800), check);
+            }
+        };
+        check();
+    }
+
+    // Keep later decisions until the missing controls arrive, falling back to a snapshot
+    gap(type, round, value) {
+        const session = this.session;
+        if (session.isHost) return;
+        const first = session.applied + 1;
+        if (value.q - first >= CSL.replayWindow) return this.synchronize();
+        this.pending.set(value.q, { type, round, value });
+        if (this.replaying) return;
+        this.replaying = true;
+        const fallback = () => {
+            if (!this.replaying) return;
+            if (session.now() - this.lastTransfer < CSL.replayDelay) {
+                this.replayTimer = session.clock.setTimeout(fallback, CSL.replayDelay);
+                return;
+            }
+            this.replaying = false;
+            this.synchronize();
+        };
+        this.replayTimer = session.clock.setTimeout(fallback, CSL.replayDelay);
+        session.send(CSL_MESSAGE.REPLAY, { first, last: value.q - 1 }, session.round, 1);
+    }
+
+    // Drain a contiguous prefix after a replay or a snapshot supersedes part of the gap
+    drain() {
+        const session = this.session;
+        for (const q of this.pending.keys()) if (q <= session.applied) this.pending.delete(q);
+        if (!this.pending.size) {
+            this.replaying = false;
+            session.clock.clearTimeout(this.replayTimer);
+            return;
+        }
+        const next = this.pending.get(session.applied + 1);
+        if (next) session.receiveControl(next.type, next.round, next.value);
+    }
+
+    // Replay authoritative controls under new transport IDs without advancing host sequence
+    replay({ first, last }) {
+        const session = this.session;
+        if (!session.isHost || !Number.isSafeInteger(first) || !Number.isSafeInteger(last)
+            || first < 1 || last < first || last > session.applied || last - first >= CSL.replayWindow) return;
+        for (let q = first; q <= last; q++) {
+            const entry = session.history.get(q);
+            if (!entry || session.now() - entry.sent < CSL.replayDelay) continue;
+            entry.sent = session.now();
+            session.send(entry.type, entry.payload, entry.round, 1);
+        }
+    }
+
+    // Dispose of recovery timers even if the quiz ends with a pending gap
+    close() {
+        this.watch.close();
+        this.session.clock.clearTimeout(this.replayTimer);
+        this.pending.clear();
     }
 
     // Produce a bounded snapshot without exposing unrevealed titles or answers
@@ -4320,6 +4677,7 @@ class CslSessionSync {
             player.connected = true;
             if (player.score > 0) player.eliminated = null;
             player.activeFrom = session.phase === "buffering" ? session.round : session.round + 1;
+            session.publish(CSL_MESSAGE.CONNECTION, { index: session.players.indexOf(player), connected: true, activeFrom: player.activeFrom });
         }
         const result = session.phase === "revealing" ? { song: session.current.result.song, finished: session.current.result.finished } : null;
         const players = result ? session.players : session.players.map(({ answer, correct, time, ...player }) => player);
@@ -4366,6 +4724,9 @@ class CslSessionSync {
         if (snapshot.ranks) {
             session.showFinalStandings(snapshot.ranks);
         }
+        this.heard(CSL_MESSAGE.SNAPSHOT);
+        this.arm();
+        this.drain();
     }
 
     // Ask the host for fresh state, limiting requests during a prolonged outage
@@ -4380,8 +4741,8 @@ class CslSessionSync {
 // Drive solo and multiplayer through the same host-authoritative round lifecycle
 class CslSession {
     // Receive immutable quiz inputs and environment-specific presentation hooks
-    constructor({ id, name, host, config, roster, plan = [], solo = false, emit, hooks, clock = globalThis, now = cslNow }) {
-        Object.assign(this, { id, name, host, solo, emit, hooks, clock, now });
+    constructor({ id, name, host, config, roster, plan = [], solo = false, volumeLookup, emit, hooks, clock = globalThis, now = cslNow }) {
+        Object.assign(this, { id, name, host, solo, volumeLookup, emit, hooks, clock, now });
         this.config = cslClone(config);
         this.plan = cslClone(plan);
         this.players = roster.map(player => ({
@@ -4396,6 +4757,7 @@ class CslSession {
         this.current = new CslRound(this, 0);
         this.sync = new CslSessionSync(this);
         this.playedRound = 0;
+        this.history = new Map();
         this.sequence = 0;
         this.applied = 0;
         this.media = new Map();
@@ -4421,10 +4783,15 @@ class CslSession {
     // Start presentation once and announce a new host session to the room
     start(announce = false) {
         this.hooks.start(this);
+        this.sync.arm();
         if (!announce) return;
+        const deadline = this.now() + CSL.volumeStartupTimeout;
+        this.volumeLookup?.prefetch(this.plan.slice(0, CSL.volumeLookAhead));
         const roster = this.players.map(({ id, name }) => ({ id, name }));
         this.send(CSL_MESSAGE.BEGIN, { config: this.config, roster }, 0, 0, () => {
-            if (this.phase === "starting") this.buffer(1);
+            if (this.phase !== "starting") return;
+            if (!this.volumeLookup) return this.buffer(1);
+            this.volumeLookup.waitForFirst(this.plan[0], deadline - this.now(), () => this.buffer(1));
         });
     }
 
@@ -4450,8 +4817,12 @@ class CslSession {
             return;
         }
         const payload = { ...value, q: ++this.sequence };
-        this.send(type, payload, round, 1, () => {
+        this.send(type, payload, round, 0, () => {
             if (this.phase === "closed" || this.phase === "stopping") return;
+            if (!this.solo) {
+                this.history.set(payload.q, { type, round, payload, sent: -Infinity });
+                if (this.history.size > CSL.replayWindow) this.history.delete(this.history.keys().next().value);
+            }
             this.receive({ session: this.id, sender: this.host, round, type }, payload);
         });
     }
@@ -4475,7 +4846,10 @@ class CslSession {
     prepare(round) {
         if (!this.isHost || round > this.config.totalSongs || this.media.has(round)) return;
         const song = this.plan[round - 1];
-        const media = { audio: song.audio, video480: song.video480, video720: song.video720, sample: song.sample };
+        const media = {
+            audio: song.audio, video480: song.video480, video720: song.video720, sample: song.sample,
+            volume: this.volumeLookup?.take(song) ?? null
+        };
         this.media.set(round, media);
         this.hooks.prepare(this, round, media);
         this.send(CSL_MESSAGE.PREPARE, media, round, 2);
@@ -4495,6 +4869,18 @@ class CslSession {
             this.maybePlay();
         });
         this.prepare(round);
+        if (!this.solo && this.phase === "buffering") {
+            const retry = () => {
+                if (this.current.bufferExpired || this.current.transitionPending) return;
+                const status = this.readiness.get(round);
+                const targets = this.active().filter(player => player !== this.self && !status?.has(player.name))
+                    .map(player => this.players.indexOf(player));
+                if (!targets.length) return;
+                this.send(CSL_MESSAGE.PREPARE, { ...this.media.get(round), targets }, round, 2, () => {}, "prepareRetry");
+                this.current.phaseScope.after(CSL.prepareRetry, retry);
+            };
+            this.current.phaseScope.after(CSL.prepareRetry, retry);
+        }
         this.maybePlay();
     }
 
@@ -4515,7 +4901,7 @@ class CslSession {
         if (status.has(this.name) && status.get(this.name) === ok) return;
         status.set(this.name, ok);
         if (!ok) this.hooks.warning(`Song ${round}: media could not load; the game will continue`);
-        this.send(CSL_MESSAGE.READY, { ok }, round);
+        if (!this.isHost && this.self?.connected) this.send(CSL_MESSAGE.READY, { ok }, round);
         this.maybePlay();
     }
 
@@ -4539,6 +4925,8 @@ class CslSession {
     lock() {
         if (!this.isHost || this.phase !== "guessing" || this.current.transitionPending) return;
         this.current.transitionPending = true;
+        this.current.answers.cutoff = Math.min(this.current.answers.cutoff, this.now() + CSL.deliveryGrace);
+        this.current.answers.freeze();
         this.publish(CSL_MESSAGE.LOCK);
     }
 
@@ -4565,7 +4953,9 @@ class CslSession {
         this.current.advanceRequested = true;
         if (this.paused && !this.current.result.finished) return;
         this.current.transitionPending = true;
-        if (this.current.result.finished) this.publish(CSL_MESSAGE.FINAL, { ranks: cslStandings(this.players, this.config.scoreType) });
+        if (this.current.result.finished) {
+            this.publish(CSL_MESSAGE.FINAL, { places: cslPackPlaces(this.players, cslStandings(this.players, this.config.scoreType)) });
+        }
         else {
             this.buffer(this.round + 1);
         }
@@ -4580,6 +4970,7 @@ class CslSession {
     stop() {
         if (!this.isHost) return this.hooks.warning("The host controls returning to the lobby; use Leave to exit");
         if (this.phase === "stopping" || this.phase === "closed") return;
+        this.volumeLookup?.close();
         this.current.scope.close();
         this.current.enter("stopping");
         const payload = { q: ++this.sequence };
@@ -4602,7 +4993,7 @@ class CslSession {
         for (const status of this.readiness.values()) status.delete(name);
         this.current.votes.delete(name);
         if (this.round) player.eliminated ??= this.round;
-        this.publish(CSL_MESSAGE.CONNECTION, { name, connected: false });
+        this.publish(CSL_MESSAGE.CONNECTION, { index: this.players.indexOf(player), connected: false, activeFrom: player.activeFrom });
         this.maybePlay();
         this.checkVotes();
     }
@@ -4614,15 +5005,20 @@ class CslSession {
         this.current.participants = new Set(this.active().map(player => player.id));
         this.current.enter("guessing");
         this.current.answers.started = this.now();
+        const duration = (this.config.guessTime + this.config.extraGuessTime) * 1000;
+        this.current.answers.cutoff = this.current.answers.started + duration + CSL.deliveryGrace;
         this.hooks.play(this);
         this.current.phaseScope.after(this.config.guessTime * 1000, () => {
             if (this.config.extraGuessTime) this.hooks.extra(this);
         });
-        this.current.phaseScope.after((this.config.guessTime + this.config.extraGuessTime) * 1000, () => {
+        this.current.phaseScope.after(duration, () => {
             this.current.answers.freeze();
             this.lock();
         });
-        if (this.isHost) this.current.scope.after(100, () => this.prepare(round + 1));
+        if (this.isHost) {
+            this.volumeLookup?.prefetch(this.plan.slice(round, round + CSL.volumeLookAhead));
+            this.current.scope.after(100, () => this.prepare(round + 1));
+        }
         for (const oldRound of this.media.keys()) if (oldRound < round) this.media.delete(oldRound);
         for (const oldRound of this.readiness.keys()) if (oldRound < round) this.readiness.delete(oldRound);
     }
@@ -4632,7 +5028,8 @@ class CslSession {
         this.current.answers.freeze();
         this.current.enter("locking");
         if (!this.isHost) return;
-        this.current.phaseScope.after(this.solo ? CSL.soloAnswerDelay : CSL.deliveryGrace, () => {
+        const remaining = Math.max(0, this.current.answers.cutoff - this.now());
+        this.current.phaseScope.after(this.solo ? CSL.soloAnswerDelay : remaining, () => {
             if (this.solo) this.beginCollection();
             else this.publish(CSL_MESSAGE.COLLECT, { commits: this.current.answers.seal() });
         });
@@ -4677,15 +5074,34 @@ class CslSession {
         const { sender, type, round } = envelope;
         const fromHost = sender === this.host;
         const player = this.players.find(player => player.name === sender);
+        if (fromHost) this.sync.heard(type, round);
+        if (type === CSL_MESSAGE.PING) {
+            if (this.isHost && this.now() - this.sync.lastPing >= 1000) {
+                this.send(CSL_MESSAGE.ANNOUNCE, { q: this.applied, phase: this.phase }, this.round, 1, () => {}, "announcement");
+            }
+            this.sync.lastPing = this.now();
+            return;
+        }
+        if (type === CSL_MESSAGE.REPLAY) {
+            this.sync.replay(value);
+            return;
+        }
         if (type === CSL_MESSAGE.ANNOUNCE) {
             if (fromHost && value.q > this.applied) this.sync.synchronize();
             return;
         }
         if (type === CSL_MESSAGE.PREPARE) {
             if (!fromHost || !(round >= this.sync.waitUntilRound && round >= this.round && round <= this.round + 1)) return;
-            if (this.media.has(round) || !cslValidMedia(value)) return;
-            this.media.set(round, value);
-            this.hooks.prepare(this, round, value);
+            if (!cslValidMedia(value)) return;
+            const { targets, ...media } = value;
+            if (targets && (!Array.isArray(targets) || !targets.includes(this.players.indexOf(this.self)))) return;
+            if (this.media.has(round)) {
+                const status = this.readiness.get(round);
+                if (targets && status?.has(this.name)) this.send(CSL_MESSAGE.READY, { ok: status.get(this.name) }, round);
+                return;
+            }
+            this.media.set(round, media);
+            this.hooks.prepare(this, round, media);
             return;
         }
         if (type === CSL_MESSAGE.READY) {
@@ -4703,7 +5119,7 @@ class CslSession {
             this.current.answers.receiveCommit(sender, player, round, value);
             return;
         }
-        if (type === CSL_MESSAGE.COMMIT_RECEIPT || type === CSL_MESSAGE.REVEAL_RECEIPT) {
+        if (type === CSL_MESSAGE.COMMIT_ACK || type === CSL_MESSAGE.REVEAL_ACK) {
             if (fromHost && round === this.round) this.current.answers.acknowledge(type, value);
             return;
         }
@@ -4743,12 +5159,30 @@ class CslSession {
             this.hooks.end(this);
             return;
         }
-        if (value.q !== this.applied + 1 || !this.acceptsTransition(type, round)) {
-            this.sync.synchronize();
-            return;
+        if (value.q !== this.applied + 1) return this.sync.gap(type, round, value);
+        if (!this.acceptsTransition(type, round)) return this.sync.synchronize();
+        if (type === CSL_MESSAGE.RESULT) {
+            if (!Array.isArray(value.players) || value.players.length !== this.players.length || !value.song) return;
+            const media = this.media.get(round);
+            if (!media && this.phase !== "waiting") return this.sync.synchronize();
+            const players = value.players.map((player, index) => ({
+                ...player, id: this.players[index].id, name: this.players[index].name
+            }));
+            const song = { ...value.song };
+            if (media) {
+                for (const field of ["audio", "video480", "video720"]) song[field] = media[field];
+            }
+            value = { ...value, players, song };
         }
-        if (!cslValidControl(type, value, this.players, this.config)) return;
+        if (!cslValidControl(type, value, this.players, this.config, this.phase === "waiting")) return;
         this.applied = value.q;
+        this.applyControl(type, round, value);
+        if (!this.isHost && type !== CSL_MESSAGE.CONNECTION) this.sync.arm();
+        this.sync.drain();
+    }
+
+    // Apply one validated decision before considering any buffered successors
+    applyControl(type, round, value) {
         if (type === CSL_MESSAGE.PAUSE) {
             this.paused = value.paused;
             this.hooks.pause(this);
@@ -4757,11 +5191,11 @@ class CslSession {
             return;
         }
         if (type === CSL_MESSAGE.CONNECTION) {
-            const target = this.players.find(player => player.name === value.name);
-            if (target) {
-                target.connected = value.connected;
-                if (!target.connected && round) target.eliminated ??= round;
-            }
+            const target = this.players[value.index];
+            target.connected = value.connected;
+            target.activeFrom = value.activeFrom;
+            if (!target.connected && round) target.eliminated ??= round;
+            if (target.connected && target.score > 0) target.eliminated = null;
             this.maybePlay();
             this.checkVotes();
             return;
@@ -4770,11 +5204,13 @@ class CslSession {
         else if (type === CSL_MESSAGE.LOCK && this.phase !== "waiting") this.beginLocking();
         else if (type === CSL_MESSAGE.COLLECT && this.phase !== "waiting") this.beginCollection(value.commits);
         else if (type === CSL_MESSAGE.RESULT) this.applyResults(value);
-        else if (type === CSL_MESSAGE.FINAL) this.showFinalStandings(value.ranks);
+        else if (type === CSL_MESSAGE.FINAL) this.showFinalStandings(cslUnpackPlaces(this.players, value.places));
     }
 
     // Invalidate timers and asynchronous answer work when this quiz ends
     close() {
+        this.volumeLookup?.close();
+        this.sync.close();
         this.current.close();
     }
 }
@@ -4844,7 +5280,7 @@ class CslAmqAdapter {
         const { settingStorage } = hostModal;
         const serializer = settingStorage.serilizer;
         const cslSerializer = Object.create(serializer);
-        // AMQ's settings code can only store 1,295 songs. Keep the full quiz settings and omit an unencodable history code.
+        // AMQ's settings code can only store 1,295 songs. Keep the full quiz settings and omit an unencodable history code
         cslSerializer.encode = (gameSettings, ...args) => {
             try {
                 return serializer.encode(gameSettings, ...args);
@@ -4884,7 +5320,7 @@ class CslAmqAdapter {
     prepare(session, round, media) {
         if (this.prepared.has(round)) return;
         this.prepared.add(round);
-        const videoInfo = createCslVideoInfo(media.audio, media.video480, media.video720);
+        const videoInfo = createCslVideoInfo(media);
         videoInfo.id = `${session.id}:${round}`;
         fireListener("quiz next video info", {
             playLength: session.config.guessTime, playbackSpeed: 1,
@@ -5038,6 +5474,7 @@ class CslController {
         this.announcementPending = false;
         this.syncRequests = new Map();
         this.lobbyCommandIds = new Set();
+        this.volumeCache = new Map();
     }
 
     // Install chat listeners and narrowly scoped native controls
@@ -5047,11 +5484,18 @@ class CslController {
         this.transport = new CslTransport({
             name: selfName,
             send: (frame, envelope) => this.transmit(frame, envelope), canSend: envelope => this.canSend(envelope),
+            progress: envelope => this.transferProgress(envelope),
             receive: (envelope, value) => this.receive(envelope, value), allow: envelope => this.allow(envelope), warning: sendSystemMessage
         });
         this.bindRoomListeners();
         this.bindAutocompleteListeners();
         this.installNativeControls();
+    }
+
+    // Long snapshots can still be arriving before a spectator has an active session
+    transferProgress({ sender, type, round }) {
+        if (type === CSL_MESSAGE.SNAPSHOT) this.lastSnapshotFragment = cslNow();
+        if (this.session && sender === this.session.host) this.session.sync.heard(type, round);
     }
 
     // Filter raw CSL traffic before AMQ formats and inserts chat rows
@@ -5234,7 +5678,7 @@ class CslController {
 
     // Replace the single retired-session record without retiring temporary departures
     rememberEndedSession(id, host = lobby.hostName) {
-        this.lastEndedSession = { id, host, roomId: this.roomId };
+        this.lastEndedSession = { id, host, roomId: this.roomId, time: cslNow(), q: (this.session?.sequence ?? 0) + 1, replied: -Infinity };
     }
 
     // Identify only a live session announced by the current room's current host
@@ -5261,8 +5705,15 @@ class CslController {
         });
     }
 
+    // Answer stragglers only in the room where this host recently ended the quiz
+    canConfirmEnd(session) {
+        return lobby.isHost && lobby.hostName === selfName && !lobby.soloMode && this.roomId === lobby.gameId && this.isEndedSession(session, selfName)
+            && cslNow() - this.lastEndedSession.time < CSL.cacheTime;
+    }
+
     // Permit public game traffic only for active CSL or its recovery handshake
     canSend({ session, type }) {
+        if (type === CSL_MESSAGE.STOP && this.canConfirmEnd(session)) return true;
         const active = this.sessionId();
         if (!active || lobby.soloMode || session !== active) return false;
         return Boolean(this.session) || [CSL_MESSAGE.SYNC, CSL_MESSAGE.REPAIR].includes(type);
@@ -5291,6 +5742,7 @@ class CslController {
             || this.session?.players.some(player => player.name === sender)
             || gameChat.spectators.some(player => player.name === sender);
         if (!roomSender) return false;
+        if ((type === CSL_MESSAGE.SYNC || type === CSL_MESSAGE.PING) && this.canConfirmEnd(session)) return true;
         if (type === CSL_MESSAGE.SYNC) return this.session?.isHost && session === this.session.id;
         if (!this.session && lobby.inLobby && sender === lobby.hostName && !this.isEndedSession(session)) {
             if (type === CSL_MESSAGE.ANNOUNCE || type === CSL_MESSAGE.PREPARE
@@ -5376,7 +5828,7 @@ class CslController {
         if (!this.validRoster(roster)) throw new Error("Invalid player roster");
         this.startSession(new CslSession({
             id: cslSessionId(), name: selfName, host: selfName, config, roster, plan, solo: this.adapter.originalSolo,
-            emit: (...args) => this.emit(...args), hooks: this.hooks()
+            volumeLookup: new CslVolumeLookup(this.volumeCache), emit: (...args) => this.emit(...args), hooks: this.hooks()
         }), true);
     }
 
@@ -5385,6 +5837,14 @@ class CslController {
         if (!this.allow(envelope)) return;
         if (!value || typeof value !== "object") return;
         const { type, sender, session, round } = envelope;
+        if ((type === CSL_MESSAGE.SYNC || type === CSL_MESSAGE.PING) && this.canConfirmEnd(session)) {
+            const ended = this.lastEndedSession;
+            if (cslNow() - ended.replied >= 1000) {
+                ended.replied = cslNow();
+                this.transport.send(session, 0, CSL_MESSAGE.STOP, { q: ended.q }, 0);
+            }
+            return;
+        }
         if (type === CSL_MESSAGE.ANNOUNCE && !this.validDiscovery(envelope, value)) return;
         if (!this.session && this.validDiscovery(envelope, value)) {
             if (this.discovery?.id !== session || this.discovery.host !== sender) {
@@ -5461,13 +5921,17 @@ class CslController {
             const result = { ...value.result, players: value.players };
             if (!cslValidControl(CSL_MESSAGE.RESULT, result, value.players, value.config)) return false;
         }
-        if (value.ranks !== null && !cslValidControl(CSL_MESSAGE.FINAL, { ranks: value.ranks }, value.players, value.config)) return false;
+        if (this.session && (value.players.length !== this.session.players.length || value.players.some((player, index) => {
+            const current = this.session.players[index];
+            return current.id !== player.id || current.name !== player.name;
+        }))) return false;
         return true;
     }
 
     // Resume a validated snapshot, restoring a returning player's lobby role first
     restoreSnapshot({ session, sender, round }, value) {
         if (this.session && this.session.id !== session) return;
+        if (this.session && (value.q < this.session.applied || round < this.session.round)) return;
         if (!this.session && lobby.isSpectator && value.players.some(player => player.name === selfName)) {
             this.syncNonce = "";
             if (!this.joiningAsPlayer) {
@@ -5497,39 +5961,48 @@ class CslController {
         if (type === CSL_MESSAGE.ANNOUNCE) return ["starting", "buffering", "guessing", "locking", "collecting", "revealing", "finished"].includes(value.phase);
         if (round === 0 || value.q === 0) return false;
         if ([CSL_MESSAGE.PLAY, CSL_MESSAGE.LOCK].includes(type)) return true;
-        if (type === CSL_MESSAGE.COLLECT) {
-            if (!Array.isArray(value.commits) || value.commits.length > CSL.maxPlayers) return false;
-            return value.commits.every(entry => {
-                if (!Array.isArray(entry) || typeof entry[0] !== "string") return false;
-                return Number.isInteger(entry[1]) && entry[1] > 0;
-            });
-        }
-        if (type === CSL_MESSAGE.RESULT) return this.validRoster(value.players) && typeof value.finished === "boolean" && cslValidSong(value.song);
+        if (type === CSL_MESSAGE.COLLECT) return Array.isArray(value.commits) && value.commits.length <= CSL.maxPlayers;
+        if (type === CSL_MESSAGE.RESULT) return typeof value.finished === "boolean" && cslValidSong(value.song, false);
         if (type === CSL_MESSAGE.FINAL) {
-            if (!Array.isArray(value.ranks) || value.ranks.length === 0 || value.ranks.length > CSL.maxPlayers) return false;
-            return value.ranks.every(rank => {
-                if (!Number.isSafeInteger(rank.id) || rank.id < 0) return false;
-                return Number.isInteger(rank.place) && rank.place > 0 && rank.place <= value.ranks.length;
-            });
+            return Array.isArray(value.places) && value.places.length > 0 && value.places.length <= CSL.maxPlayers
+                && value.places.every(place => Number.isInteger(place) && place > 0 && place <= value.places.length);
         }
         if (type === CSL_MESSAGE.PAUSE) return typeof value.paused === "boolean";
-        if (type !== CSL_MESSAGE.CONNECTION) return false;
-        return typeof value.name === "string" && value.name.length > 0 && value.name.length <= 64
-            && typeof value.connected === "boolean";
+        return type === CSL_MESSAGE.CONNECTION && Number.isInteger(value.index) && value.index >= 0
+            && value.index < CSL.maxPlayers && typeof value.connected === "boolean";
     }
 
     // Request fresh state with a nonce that cannot be satisfied by chat history
-    sync(attempt = 0) {
+    sync() {
+        let attempt = 0;
         const session = this.sessionId();
-        if (!session || this.session?.isHost || lobby.soloMode || cslNow() - this.lastSyncSent < 4000) return;
-        this.lastSyncSent = cslNow();
-        this.syncNonce ||= cslRandom();
-        const nonce = this.syncNonce;
-        this.transport.send(session, 0, CSL_MESSAGE.SYNC, { nonce }, 1, () => { }, "sync");
-        // Retry a lost request or entirely missing snapshot without polling a healthy room
-        if (attempt < 2) this.roomScope.after(CSL.syncDelay, () => {
-            if (this.syncNonce === nonce && this.sessionId() === session) this.sync(attempt + 1);
-        });
+        if (!session || this.session?.isHost || lobby.soloMode || this.syncNonce || cslNow() - this.lastSyncSent < 4000) return;
+        const nonce = this.syncNonce = cslRandom();
+        this.lastSnapshotFragment = -Infinity;
+        const applied = this.session?.applied;
+        const request = () => {
+            if (this.syncNonce !== nonce || this.sessionId() !== session) return;
+            if (this.session && this.session.applied > applied && !this.session.sync.pending.size) {
+                this.syncNonce = "";
+                return;
+            }
+            if (cslNow() - this.lastSnapshotFragment < CSL.watchdogGrace) {
+                this.roomScope.after(CSL.syncDelay, request);
+                return;
+            }
+            if (attempt++ >= 3) {
+                this.syncNonce = "";
+                if (this.session) {
+                    sendSystemMessage("The CSL host stopped responding. Returning to the lobby.");
+                    this.end();
+                }
+                return;
+            }
+            this.lastSyncSent = cslNow();
+            this.transport.send(session, 0, CSL_MESSAGE.SYNC, { nonce }, 1, () => {}, "sync");
+            this.roomScope.after(CSL.syncDelay, request);
+        };
+        request();
     }
 
     // Use AMQ's current lobby state for manual prompts, independently of CSL tracking
