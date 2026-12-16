@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Mega Commands
 // @namespace    https://github.com/kempanator
-// @version      0.186
+// @version      0.187
 // @description  Commands for AMQ Chat
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -27,7 +27,7 @@ IMPORTANT: disable these scripts before installing
 - may the sample go on by einlar
 
 GAME SETTINGS
-/size [2-40]              change room size
+/size [2-100]             change room size
 /type [oei]               change song types
 /random                   change selection type to random
 /unwatched                change selection type to unwatched
@@ -138,7 +138,6 @@ const MAX_COMMAND_DELAY = 2147483647; // 2^31 - 1, larger values can overflow
 let storedSettingSchema;
 let lastCommandStorageError = null;
 let saveData;
-let animeListLower = []; //store lowercase version for faster compare speed
 let autoAcceptInvite;
 let autoCopy;
 let autoDownloadSong;
@@ -165,6 +164,7 @@ let autoVoteLobby;
 let autoVoteSkip;
 let backgroundURL;
 let commandPrefix;
+let commandPickerEnabled;
 let commands;
 let continueSample;
 let coopPaste;
@@ -232,12 +232,11 @@ let reorderEditors;
 let reorderDrag;
 let reorderRefreshTimer;
 let reorderRefreshPending;
-let helpText;
 
-// Hotkey actions, defaults, and display order
+// Hotkey actions, defaults, and execution order
 const hotkeyActions = {
     autoKey: {
-        label: "Toggle Autokey",
+        label: "Toggle Auto Key",
         run: () => executeHotkeyCommand("ak")
     },
     dropdown: {
@@ -275,7 +274,7 @@ const hotkeyActions = {
         run: () => executeHotkeyCommand("rejoin")
     },
     lobby: {
-        label: "Return To Lobby",
+        label: "Return to Lobby",
         run: () => executeHotkeyCommand("lobby")
     },
     pause: {
@@ -291,7 +290,7 @@ const hotkeyActions = {
         run: () => executeHotkeyCommand("relog")
     },
     mcHelpWindow: {
-        label: "Open This Window",
+        label: "Open Commands",
         run: () => {
             $("#mcSettingsModal").modal("toggle");
         }
@@ -463,6 +462,28 @@ const socialStatusMap = {
 
 // Active controls own state changes, status messages, and follow-up actions
 const commandControls = {
+    coopPaste: {
+        enabled: () => coopPaste,
+        set(value) {
+            coopPaste = value;
+        },
+        status: () => "co-op auto answer copy/paste " + (coopPaste ? "enabled" : "disabled"),
+    },
+    autoDownloadJson: {
+        enabled: () => autoDownloadJson.length > 0,
+        set(value) {
+            autoDownloadJson = value;
+        },
+        status: () => autoDownloadJson.length ? "auto download JSON enabled for: " + autoDownloadJson.join(", ") : "auto download JSON disabled",
+    },
+    printLoot: {
+        enabled: () => printLoot,
+        set(value) {
+            printLoot = value;
+        },
+        status: () => "print loot " + (printLoot ? "enabled" : "disabled"),
+        afterChange: saveSettings,
+    },
     autoReady: {
         enabled: () => Boolean(autoReady),
         set(value) {
@@ -509,6 +530,7 @@ const commandControls = {
         status: () => `auto key ${autoKey ? "enabled" : "disabled"}`,
     },
     autoThrow: {
+        description: "Automatically send a quiz answer at a configured time each song.",
         enabled: () => autoThrow.time.length > 0,
         set(value) {
             autoThrow = value;
@@ -669,12 +691,6 @@ const chatColorKeys = {
     friend: "smColorFriendColor",
     blocked: "smColorBlockedColor",
 };
-const autoThrowModes = {
-    at: "text", autothrow: "text",
-    att: "timedText", autothrowtime: "timedText",
-    atmc: "choice", autothrowmc: "choice", autothrowmultichoice: "choice", autothrowmultiplechoice: "choice",
-    attmc: "timedChoice", autothrowtimemc: "timedChoice", autothrowtimemultichoice: "timedChoice",
-};
 const nameFormatAliases = {
     l: "lower", low: "lower", lower: "lower", lowercase: "lower",
     u: "upper", up: "upper", upper: "upper", uppercase: "upper",
@@ -757,7 +773,7 @@ const rollOperations = [
     })),
 ];
 const rollOptionMap = new Map(rollOperations.flatMap(operation => operation.aliases.map(alias => [alias, operation])));
-const rollUsage = ["/roll [positive high]", "/roll [low] [high]", ...rollOperations.map(operation => `/roll ${operation.usage}`), "/roll [choice, choice, ...]"];
+const rollUsage = ["/roll [number]", "/roll [low] [high]", ...rollOperations.map(operation => `/roll ${operation.usage}`), "/roll [choice, choice, ...]"];
 const rollHelp = "Use one positive upper bound, two ordered integers, a supported mode (" + rollOperations.map(operation => operation.usage).join(", ") + "), or comma-separated choices.";
 
 const sampleAliases = {
@@ -1119,15 +1135,19 @@ const animeListActionAliases = {
     s: "status", status: "status",
     off: "clear", clear: "clear", remove: "clear", delete: "clear"
 };
-const animeListUsage = ["/list [a|m|k|o] [username] [wchdp|all|none]", "/list [anilist|mal|kitsu|animeoshi] [username] [wchdp|all|none]", "/list status", "/list off"];
+const animeListUsage = ["/list [a|m|k|o] [username] [wchdp|all|none]", "/list status", "/list off"];
 const animeListHelp = "Use " + animeListUsage.join(", ") + ".";
 
 // === Command definitions and dispatch ===
 
+// Put the primary spelling first for the picker. Examples pair arguments with a description so the browser can add the current prefix.
 const commandRegistry = [
     {
         aliases: ["players"],
         description: "List players, optionally in lowercase or uppercase.",
+        category: "Room and quiz",
+        usage: ["/players [lower | upper]"],
+        examples: [["upper", "List player names in uppercase"]],
         run(context) {
             const { argsLower, reply } = context;
             reply(formatNameList(getPlayerList(), argsLower[0]).join(", "));
@@ -1136,6 +1156,9 @@ const commandRegistry = [
     {
         aliases: ["spectators"],
         description: "List spectators, optionally in lowercase or uppercase.",
+        category: "Room and quiz",
+        usage: ["/spectators [lower | upper]"],
+        examples: [["lower", "List spectator names in lowercase"]],
         run(context) {
             const { argsLower, reply } = context;
             reply(formatNameList(getSpectatorList(), argsLower[0]).join(", "));
@@ -1144,6 +1167,12 @@ const commandRegistry = [
     {
         aliases: ["teammates"],
         description: "List teammates for yourself, a player, or a team number.",
+        category: "Room and quiz",
+        usage: ["/teammates [player or team number] [lower | upper]"],
+        examples: [
+            ["", "List your team"],
+            ["2 upper", "List team 2 in uppercase"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length > 2) return reply("Use [player or team number] [lower or upper].", true);
@@ -1165,6 +1194,12 @@ const commandRegistry = [
     {
         aliases: ["teamnumber", "teamnum"],
         description: "Show the team number of a player.",
+        category: "Room and quiz",
+        usage: ["/teamnumber [player]"],
+        examples: [
+            ["", "Show your team number"],
+            ["Hibiki", "Find Hibiki’s team"],
+        ],
         run(context) {
             const { argsLower, reply } = context;
             reply(getTeamNumber(argsLower[0] || selfName));
@@ -1173,7 +1208,13 @@ const commandRegistry = [
     {
         aliases: ["roll"],
         description: "Roll integers, choose players or anime, sample genres/tags, or randomize teams and relay orders.",
+        category: "Chat",
         usage: rollUsage,
+        examples: [
+            ["6", "Roll a six-sided die"],
+            ["3 10", "Roll from 3 through 10"],
+            ["red, blue, green", "Pick one color"],
+        ],
         async run(context) {
             const { args, argsLower, argsText, reply } = context;
             if (!args.length) return reply(rollHelp, true);
@@ -1191,8 +1232,14 @@ const commandRegistry = [
     },
     {
         aliases: ["shuffle"],
-        description: "Shuffle a list of anything (separate with commas).",
-        usage: ["/shuffle [list]"],
+        description: "Shuffle teams, a list of names or your own comma-separated choices.",
+        category: "Chat",
+        usage: ["/shuffle [players | spectators | teammates [team number]]", "/shuffle <item, item, ...>"],
+        examples: [
+            ["", "Shuffle teams"],
+            ["players", "Shuffle the player list"],
+            ["red, blue, green", "Shuffle three colors"],
+        ],
         run(context) {
             const { args, argsLower, argsText, reply } = context;
             if (!args.length) return lobby.shuffleTeams();
@@ -1215,16 +1262,20 @@ const commandRegistry = [
     {
         aliases: ["calc", "math"],
         description: "Calculate a math expression.",
-        usage: ["/calc [expression]"],
+        category: "Chat",
+        usage: ["/calc <expression>"],
+        examples: [["(12 + 8) / 4", "Add 12 and 8, then divide by 4 to get 5"]],
         run(context) {
             const { argsText, reply } = context;
             reply(calc(argsText));
         },
     },
     {
-        aliases: ["roomsize", "size"],
-        description: "Change room size.",
-        usage: ["/size [room size]"],
+        aliases: ["roomsize", "rs", "size"],
+        description: "Set the room’s player limit to at least 2.",
+        category: "Room settings",
+        usage: ["/roomsize <player limit>"],
+        examples: [["8", "Allow up to 8 players"]],
         run(context) {
             if (context.args.length !== 1) return context.reply("Use one room size of at least 2.", true);
             const { argsLower } = context;
@@ -1236,7 +1287,12 @@ const commandRegistry = [
     {
         aliases: ["loot", "looting"],
         description: "Change to looting mode with inventory size and looting time.",
-        usage: ["/loot [size] [time]"],
+        category: "Room settings",
+        usage: ["/loot [inventory size] [seconds]"],
+        examples: [
+            ["", "Switch to looting mode"],
+            ["10 60", "Allow 10 items and 60 seconds to loot"],
+        ],
         run(context) {
             if (context.args.length > 2) {
                 return context.reply("Use /loot [inventory size] [looting time].", true);
@@ -1272,9 +1328,15 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["t", "type", "types", "songtype", "songtypes"],
-        description: "Change song types.",
-        usage: ["/type [oei]"],
+        aliases: ["type", "t", "types", "songtype", "songtypes"],
+        description: "Choose song types by name or combine o, e and i for openings, endings and inserts. Add a count to set a quota.",
+        category: "Room settings",
+        usage: ["/type <openings | endings | inserts | all | oei>", "/type <type> <count>"],
+        examples: [
+            ["oe", "Use openings and endings"],
+            ["openings 10", "Set the opening count to 10"],
+            ["all", "Enable every song type"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length === 1) {
@@ -1303,6 +1365,7 @@ const commandRegistry = [
     {
         aliases: ["random"],
         description: "Change selection type to random.",
+        category: "Room settings",
         usage: ["/random"],
         run(context) {
             return changeGameSettings(settings => {
@@ -1315,6 +1378,7 @@ const commandRegistry = [
     {
         aliases: ["unwatched"],
         description: "Change selection type to unwatched.",
+        category: "Room settings",
         usage: ["/unwatched"],
         run(context) {
             return changeGameSettings(settings => {
@@ -1327,6 +1391,7 @@ const commandRegistry = [
     {
         aliases: ["watched"],
         description: "Change selection type to watched.",
+        category: "Room settings",
         usage: ["/watched"],
         run(context) {
             return changeGameSettings(settings => {
@@ -1339,6 +1404,12 @@ const commandRegistry = [
     {
         aliases: ["songselection", "selection"],
         description: "Configure random, watched, and unwatched song selection.",
+        category: "Room settings",
+        usage: ["/songselection <random | watched | unwatched | all> <count>"],
+        examples: [
+            ["watched 10", "Set the watched count to 10"],
+            ["random 5", "Set the random count to 5"],
+        ],
         run(context) {
             const option = getOptionByAlias(selectionAliases, context.argsLower[0]);
             const count = parseBoundedInteger(context.args[1], 0);
@@ -1357,9 +1428,14 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["time", "guesstime"],
-        description: "Change song guess time.",
-        usage: ["/time [seconds or low-high]"],
+        aliases: ["guesstime", "gt", "time"],
+        description: "Set the time available to guess each song.",
+        category: "Room settings",
+        usage: ["/guesstime <seconds | low-high>"],
+        examples: [
+            ["15", "Allow 15 seconds per guess"],
+            ["10-20", "Randomize between 10 and 20 seconds"],
+        ],
         run(context) {
             const values = parseIntegerRange(context.optionsText, 1, Number.MAX_SAFE_INTEGER);
             if (!values) return context.reply("Use one valid integer or an ascending integer range.", true);
@@ -1372,9 +1448,14 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["etime", "extratime", "extraguesstime"],
-        description: "Change song guess extra time.",
-        usage: ["/extratime [seconds or low-high]"],
+        aliases: ["extraguesstime", "egt", "extratime", "etime"],
+        description: "Set the extra guessing time for each song.",
+        category: "Room settings",
+        usage: ["/extraguesstime <seconds | low-high>"],
+        examples: [
+            ["5", "Add 5 seconds per guess"],
+            ["2-4", "Add a random 2 to 4 seconds"],
+        ],
         run(context) {
             const values = parseIntegerRange(context.optionsText, 0, Number.MAX_SAFE_INTEGER);
             if (!values) return context.reply("Use one valid integer or an ascending integer range.", true);
@@ -1387,9 +1468,15 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["sp", "sample", "samplepoint", "startpoint"],
-        description: "Change start sample point.",
-        usage: ["/sample [start|medium|end]", "/sample [percentage or low-high]"],
+        aliases: ["sample", "sp", "samplepoint", "startpoint"],
+        description: "Choose where each song sample begins.",
+        category: "Room settings",
+        usage: ["/sample <start | medium | end | percentage | low-high>"],
+        examples: [
+            ["start", "Play from the start"],
+            ["50", "Start halfway through"],
+            ["20-80", "Randomize the start within this range"],
+        ],
         run(context) {
             const named = getOptionByAlias(sampleAliases, context.optionsText);
             const values = named === undefined ? parseIntegerRange(context.optionsText, 0, 100) : undefined;
@@ -1408,9 +1495,11 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["lives", "life"],
-        description: "Change number of lives.",
-        usage: ["/lives [1-5]"],
+        aliases: ["lives"],
+        description: "Switch to lives mode and set the starting lives.",
+        category: "Room settings",
+        usage: ["/lives <1–5>"],
+        examples: [["3", "Start each player with 3 lives"]],
         run(context) {
             if (context.args.length !== 1) return context.reply("Use one life count from 1–5.", true);
             const { argsLower, reply } = context;
@@ -1427,8 +1516,13 @@ const commandRegistry = [
     },
     {
         aliases: ["boss"],
-        description: "Change to boss mode.",
-        usage: ["/boss [lives] [powerups] [maxsongs]"],
+        description: "Switch to boss mode with optional custom settings.",
+        category: "Room settings",
+        usage: ["/boss [lives powerups maxSongs]"],
+        examples: [
+            ["", "Switch to boss mode"],
+            ["3 2 20", "Use 3 lives, 2 powerups and at most 20 songs"],
+        ],
         run(context) {
             const { args, reply } = context;
             if (!args.length) return changeGameSettings({ scoreType: quiz.SCORE_TYPE_IDS.BOSS });
@@ -1445,8 +1539,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["hint", "hints"],
+        aliases: ["hint"],
         description: "Change to hint mode.",
+        category: "Room settings",
         usage: ["/hint"],
         run(context) {
             const { args } = context;
@@ -1456,9 +1551,11 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["team", "teams", "teamsize"],
-        description: "Change team size.",
-        usage: ["/team [team size]"],
+        aliases: ["teamsize", "team"],
+        description: "Set the number of players on each team.",
+        category: "Room settings",
+        usage: ["/teamsize <players per team>"],
+        examples: [["4", "Set teams of 4"]],
         run(context) {
             if (context.args.length !== 1) return context.reply("Use one positive team size.", true);
             const { argsLower, reply } = context;
@@ -1468,9 +1565,11 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["n", "songs", "numsongs"],
-        description: "Change number of songs.",
-        usage: ["/songs [song count]"],
+        aliases: ["songs", "n", "numsongs"],
+        description: "Set the number of songs in the quiz.",
+        category: "Room settings",
+        usage: ["/songs <count>"],
+        examples: [["20", "Play 20 songs"]],
         run(context) {
             if (context.args.length !== 1) return context.reply("Use one positive song count.", true);
             const { argsLower, reply } = context;
@@ -1480,9 +1579,14 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["d", "dif", "difficulty"],
-        description: "Change difficulty.",
-        usage: ["/dif [easy|medium|hard|emh]", "/dif [percentage or low-high]"],
+        aliases: ["difficulty", "d", "dif"],
+        description: "Choose easy, medium or hard songs by combining e, m and h, or enter a percentage range.",
+        category: "Room settings",
+        usage: ["/difficulty <easy | medium | hard | emh | percentage | low-high>"],
+        examples: [
+            ["em", "Include easy and medium songs"],
+            ["30-70", "Use a difficulty range of 30% to 70%"],
+        ],
         run(context) {
             const flags = parseAliasOrFlags(context.optionsText, difficultyAliases, "emh");
             const values = flags === undefined ? parseIntegerRange(context.optionsText, 0, 100) : undefined;
@@ -1504,8 +1608,14 @@ const commandRegistry = [
     },
     {
         aliases: ["year", "years"],
-        description: "Change year filter.",
-        usage: ["/year [low] [high]"],
+        description: "Filter anime by release year.",
+        category: "Room settings",
+        usage: ["/year [year | first-last]"],
+        examples: [
+            ["2020", "Only include anime from 2020"],
+            ["2010-2019", "Include the 2010s"],
+            ["", "Reset the vintage filter"],
+        ],
         run(context) {
             if (!context.args.length) {
                 return changeGameSettings({ vintage: hostModal.DEFUALT_SETTINGS.vintage });
@@ -1521,8 +1631,14 @@ const commandRegistry = [
     },
     {
         aliases: ["season", "seasons"],
-        description: "Change season filter (winter, spring, summer, fall).",
-        usage: ["/season [text]"],
+        description: "Filter releases by season from winter through fall.",
+        category: "Room settings",
+        usage: ["/season [season | first-last]"],
+        examples: [
+            ["spring", "Only include spring releases"],
+            ["winter-summer", "Include winter through summer"],
+            ["", "Include every season"],
+        ],
         run(context) {
             const parts = context.args.length ? parseRangeEndpoints(context.optionsText) : ["winter", "fall"];
             const values = parts?.map(value => getOptionByAlias(seasonValues, value));
@@ -1541,8 +1657,14 @@ const commandRegistry = [
     },
     {
         aliases: ["vintage"],
-        description: "Change vintage.",
-        usage: ["/vintage [text]"],
+        description: "Filter releases by season and year.",
+        category: "Room settings",
+        usage: ["/vintage [season year] [- season year]"],
+        examples: [
+            ["fall 2020", "Only include fall 2020"],
+            ["spring 2015 - fall 2020", "Include both seasons and everything between"],
+            ["", "Reset the vintage filter"],
+        ],
         run(context) {
             if (!context.args.length) {
                 return changeGameSettings({ vintage: hostModal.DEFUALT_SETTINGS.vintage });
@@ -1574,8 +1696,13 @@ const commandRegistry = [
     },
     {
         aliases: ["genre", "genres"],
-        description: "Change genre.",
-        usage: ["/genre [text]"],
+        description: "Include genres by name or ID.",
+        category: "Room settings",
+        usage: ["/genre [name or ID, ...]"],
+        examples: [
+            ["Action, Comedy", "Include Action and Comedy"],
+            ["", "Clear the genre filter"],
+        ],
         run(context) {
             const matches = context.args.length ? resolveNameOrIdList(context, idTranslator.genreNames) : [];
             if (!matches) return;
@@ -1584,8 +1711,13 @@ const commandRegistry = [
     },
     {
         aliases: ["tag", "tags"],
-        description: "Change tags.",
-        usage: ["/tag [text]"],
+        description: "Include tags by name or ID.",
+        category: "Room settings",
+        usage: ["/tag [name or ID, ...]"],
+        examples: [
+            ["Isekai", "Include the Isekai tag"],
+            ["", "Clear the tag filter"],
+        ],
         run(context) {
             const matches = context.args.length ? resolveNameOrIdList(context, idTranslator.tagNames) : [];
             if (!matches) return;
@@ -1593,8 +1725,11 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["pscore", "pscores", "playerscore", "playerscores"],
-        description: "Change the player score filter.",
+        aliases: ["playerscore", "pscore"],
+        description: "Change the player score filter in quiz settings.",
+        category: "Room settings",
+        usage: ["/playerscore <1–10 | low-high>"],
+        examples: [["7-10", "Include player scores of 7 or higher"]],
         run(context) {
             const values = parseIntegerRange(context.optionsText, 1, 10);
             if (!values) {
@@ -1608,8 +1743,11 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["ascore", "ascores", "animescore", "animescores"],
-        description: "Change the anime score filter.",
+        aliases: ["animescore", "ascore"],
+        description: "Change the anime score filter in quiz settings.",
+        category: "Room settings",
+        usage: ["/animescore <1–10 | low-high>"],
+        examples: [["8-10", "Include anime scores of 8 or higher"]],
         run(context) {
             const values = parseIntegerRange(context.optionsText, 1, 10);
             if (!values) {
@@ -1625,7 +1763,9 @@ const commandRegistry = [
     {
         aliases: ["skip"],
         description: "Vote skip on current song.",
+        category: "Room and quiz",
         usage: ["/skip"],
+        pickerAvailable: type => type === "chat" && quiz.inQuiz,
         run(context) {
             voteToSkip();
         },
@@ -1633,7 +1773,9 @@ const commandRegistry = [
     {
         aliases: ["pause"],
         description: "Pause/unpause game.",
+        category: "Room and quiz",
         usage: ["/pause"],
+        pickerAvailable: type => type === "chat" && quiz.inQuiz && quiz.isHost,
         run(context) {
             if (!quiz.inQuiz) return;
             socket.sendCommand({ type: "quiz", command: `quiz ${quiz.pauseButton.pauseOn ? "unpause" : "pause"}` });
@@ -1642,6 +1784,7 @@ const commandRegistry = [
     {
         aliases: ["mutereplay", "mr"],
         description: "Mute song when the replay starts.",
+        category: "Playback",
         usage: ["/mutereplay"],
         controlName: "muteReplay",
         control: commandControls.muteReplay,
@@ -1652,6 +1795,7 @@ const commandRegistry = [
     {
         aliases: ["mutesubmit", "ms"],
         description: "Mute song when you submit your answer.",
+        category: "Playback",
         usage: ["/mutesubmit"],
         controlName: "muteSubmit",
         control: commandControls.muteSubmit,
@@ -1662,6 +1806,7 @@ const commandRegistry = [
     {
         aliases: ["noafkkick"],
         description: "Prevent disconnects and host removal for being idle.",
+        category: "Automation",
         usage: ["/noafkkick"],
         controlName: "noAfkKick",
         control: commandControls.noAfkKick,
@@ -1672,7 +1817,11 @@ const commandRegistry = [
     {
         aliases: ["animatedavatars"],
         description: "Enable avatar animations or display static poses.",
-        usage: ["/animatedavatars", "/animatedavatars [on|off]"],
+        usage: ["/animatedavatars [on | off]"],
+        examples: [
+            ["on", "Play avatar animations"],
+            ["off", "Show static poses"],
+        ],
         controlName: "animatedAvatars",
         control: commandControls.animatedAvatars,
         run(context) {
@@ -1688,9 +1837,17 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["avs", "asv", "autoskip", "autovoteskip"],
-        description: "Automatically vote to skip based on time, correct answer, or team valid answer.",
-        usage: ["/autoskip", "/autoskip [seconds]", "/autoskip valid"],
+        aliases: ["autovoteskip", "avs", "asv", "autoskip"],
+        description: "Vote to skip after a delay, a valid team answer or a correct answer. Use guess or replay to toggle AMQ’s built-in skip options.",
+        category: "Automation",
+        usage: ["/autovoteskip [seconds | low-high | valid | correct]", "/autovoteskip <guess | replay>"],
+        examples: [
+            ["", "Toggle instant skipping"],
+            ["2-4", "Wait a random 2 to 4 seconds"],
+            ["valid", "Wait for a valid team answer"],
+            ["correct", "Skip only correct answers"],
+            ["replay", "Toggle AMQ’s replay skip setting"],
+        ],
         controlName: "autoVoteSkip",
         control: commandControls.autoVoteSkip,
         run(context) {
@@ -1730,8 +1887,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["ak", "autokey", "autosubmit"],
+        aliases: ["autokey", "ak", "autosubmit"],
         description: "Automatically send quiz answer on each key press.",
+        category: "Automation",
         usage: ["/autokey"],
         controlName: "autoKey",
         control: commandControls.autoKey,
@@ -1741,67 +1899,60 @@ const commandRegistry = [
         },
     },
     {
-        aliases: [
-            "at",
-            "att",
-            "atmc",
-            "attmc",
-            "autothrow",
-            "autothrowtime",
-            "autothrowmc",
-            "autothrowmultichoice",
-            "autothrowmultiplechoice",
-            "autothrowtimemc",
-            "autothrowtimemultichoice",
+        aliases: ["autothrow", "at"],
+        description: "Automatically submit a text answer at the start of each song.",
+        category: "Automation",
+        usage: ["/autothrow [answer]"],
+        examples: [
+            ["One Piece", "Submit One Piece every song"],
+            ["", "Stop automatic answers"],
         ],
-        description: "Automatically send a quiz answer at a configured time each song.",
-        usage: ["/autothrow [text]", "/att [seconds or low-high] [text]", "/atmc [1-4 or random]", "/attmc [seconds or low-high] [1-4 or random]"],
         controlName: "autoThrow",
         control: commandControls.autoThrow,
-        run(context) {
-            const { command, args, argsLower, argsText, reply } = context;
-            if (!args.length) {
-                return applyCommandControl("autoThrow", { time: [], text: null, multichoice: null }, context);
-            }
-            const mode = autoThrowModes[command];
-            if (mode === "text") {
-                const text = translateShortcodeToUnicode(argsText).text;
-                return applyCommandControl("autoThrow", { time: [1], text, multichoice: null }, context, () => `auto throwing: ${text}`);
-            }
-            if (mode === "choice") {
-                const multichoice = parseMultichoiceAnswer(argsText);
-                if (
-                    args.length !== 1
-                    || multichoice === undefined
-                ) {
-                    return reply("Choose 1–4 or random.", true);
-                }
-                return applyCommandControl("autoThrow", { time: [100], text: null, multichoice }, context,
-                    () => `auto throwing multichoice item: ${multichoice}`);
-            }
-            const parsed = parseTimedAnswer(context, mode === "timedChoice");
-            if (!parsed) {
-                return reply("Use one nonnegative time or an ordered range, followed by text or a choice.", true);
-            }
-            const { time, answer } = parsed;
-            const seconds = time.map(value => value / 1000);
-            if (mode === "timedText") {
-                const text = translateShortcodeToUnicode(answer).text;
-                applyCommandControl("autoThrow", { time, text, multichoice: null }, context,
-                    () => `auto throwing: ${text} after ${seconds.join("-")} seconds`);
-            }
-            else if (mode === "timedChoice") {
-                const multichoice = parseMultichoiceAnswer(answer);
-                if (multichoice === undefined) return reply("Choose 1–4 or random.", true);
-                applyCommandControl("autoThrow", { time, text: null, multichoice }, context,
-                    () => `auto throwing multichoice item: ${multichoice} after ${seconds.join("-")} seconds`);
-            }
-        },
+        run: context => runAutoThrowCommand(context, "text"),
+    },
+    {
+        aliases: ["autothrowtime", "att"],
+        description: "Automatically submit a text answer after a delay each song.",
+        category: "Automation",
+        usage: ["/autothrowtime", "/autothrowtime <seconds | low-high> <answer>"],
+        examples: [
+            ["5 One Piece", "Submit One Piece after 5 seconds"],
+            ["2-4 Naruto", "Wait 2 to 4 seconds before submitting Naruto"],
+            ["", "Stop automatic answers"],
+        ],
+        run: context => runAutoThrowCommand(context, "timedText"),
+    },
+    {
+        aliases: ["autothrowmc", "atmc", "autothrowmultichoice", "autothrowmultiplechoice"],
+        description: "Automatically select a multiple-choice answer at the start of each song.",
+        category: "Automation",
+        usage: ["/autothrowmc [1–4 | random]"],
+        examples: [
+            ["2", "Select the second answer"],
+            ["random", "Pick a random answer"],
+            ["", "Stop automatic answers"],
+        ],
+        run: context => runAutoThrowCommand(context, "choice"),
+    },
+    {
+        aliases: ["autothrowtimemc", "attmc", "autothrowtimemultichoice"],
+        description: "Automatically select a multiple-choice answer after a delay each song.",
+        category: "Automation",
+        usage: ["/autothrowtimemc", "/autothrowtimemc <seconds | low-high> <1–4 | random>"],
+        examples: [
+            ["3 1", "Pick the first answer after 3 seconds"],
+            ["2-4 random", "Wait 2 to 4 seconds and pick at random"],
+            ["", "Stop automatic answers"],
+        ],
+        run: context => runAutoThrowCommand(context, "timedChoice"),
     },
     {
         aliases: ["autocopy", "ac"],
         description: "Automatically copy answer from the specified player on your team.",
-        usage: ["/autocopy [name]"],
+        category: "Automation",
+        usage: ["/autocopy [teammate]"],
+        examples: [["Hibiki", "Copy Hibiki’s answers"]],
         controlName: "autoCopy",
         control: commandControls.autoCopy,
         run(context) {
@@ -1817,7 +1968,13 @@ const commandRegistry = [
     {
         aliases: ["automute", "am"],
         description: "Mute after a fixed delay or a random delay within a range. No arguments disable the shared mute automation.",
-        usage: ["/automute [seconds or low-high]"],
+        category: "Automation",
+        usage: ["/automute [seconds | low-high]"],
+        examples: [
+            ["5", "Mute after 5 seconds"],
+            ["2-4", "Mute after a random 2 to 4 seconds"],
+            ["", "Disable mute automation"],
+        ],
         controlName: "autoMute",
         control: commandControls.autoMute,
         run(context) {
@@ -1827,7 +1984,13 @@ const commandRegistry = [
     {
         aliases: ["autounmute", "au"],
         description: "Unmute after a fixed delay or a random delay within a range. No arguments disable the shared mute automation.",
-        usage: ["/autounmute [seconds or low-high]"],
+        category: "Automation",
+        usage: ["/autounmute [seconds | low-high]"],
+        examples: [
+            ["4", "Unmute after 4 seconds"],
+            ["2-4", "Unmute after a random 2 to 4 seconds"],
+            ["", "Disable mute automation"],
+        ],
         run(context) {
             return handleAutoMuteArgs(context, "unmute");
         },
@@ -1835,7 +1998,12 @@ const commandRegistry = [
     {
         aliases: ["automutetoggle", "amt"],
         description: "Toggle mute at each time in a list of at least two distinct times. No arguments disable the shared mute automation.",
-        usage: ["/automutetoggle [seconds, seconds, ...]"],
+        category: "Automation",
+        usage: ["/automutetoggle [time, time, ...]"],
+        examples: [
+            ["2,4,8", "Toggle mute at 2, 4 and 8 seconds"],
+            ["", "Disable mute automation"],
+        ],
         run(context) {
             return handleAutoMuteArgs(context, "toggle");
         },
@@ -1843,7 +2011,12 @@ const commandRegistry = [
     {
         aliases: ["automuterandom", "amr"],
         description: "Mute for a fixed duration at a random point in the song. No arguments disable the shared mute automation.",
-        usage: ["/automuterandom [duration]"],
+        category: "Automation",
+        usage: ["/automuterandom [seconds]"],
+        examples: [
+            ["5", "Mute for 5 seconds at a random point"],
+            ["", "Disable mute automation"],
+        ],
         run(context) {
             return handleAutoMuteArgs(context, "randomMute");
         },
@@ -1851,15 +2024,26 @@ const commandRegistry = [
     {
         aliases: ["autounmuterandom", "aur"],
         description: "Unmute for a fixed duration at a random point in the song. No arguments disable the shared mute automation.",
-        usage: ["/autounmuterandom [duration]"],
+        category: "Automation",
+        usage: ["/autounmuterandom [seconds]"],
+        examples: [
+            ["5", "Unmute for 5 seconds at a random point"],
+            ["", "Disable mute automation"],
+        ],
         run(context) {
             return handleAutoMuteArgs(context, "randomUnmute");
         },
     },
     {
         aliases: ["autohint"],
-        description: "Automatically request a hint in hint mode.",
-        usage: ["/autohint [type]"],
+        description: "Choose which hint to request automatically in hint mode.",
+        category: "Automation",
+        usage: ["/autohint [name | info | multichoice | tiny | blur | audio | off]"],
+        examples: [
+            ["info", "Request song information"],
+            ["mc", "Request multiple choice"],
+            ["off", "Stop requesting hints"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (!args.length) autoHint = "";
@@ -1871,6 +2055,7 @@ const commandRegistry = [
     {
         aliases: ["autoready"],
         description: "Automatically ready up when you join a lobby.",
+        category: "Automation",
         usage: ["/autoready"],
         controlName: "autoReady",
         control: commandControls.autoReady,
@@ -1879,9 +2064,14 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["autostart", "astart", "ast"],
-        description: "Automatically start the game when everyone is ready if you are host.",
-        usage: ["/autostart"],
+        aliases: ["autostart", "ast", "astart"],
+        description: "As host, start the game when everyone is ready. Set a delay and optionally limit the number of games.",
+        category: "Automation",
+        usage: ["/autostart [delay in seconds] [games | inf]"],
+        examples: [
+            ["5 2", "Wait 5 seconds and start the next 2 games"],
+            ["5 inf", "Wait 5 seconds before every game"],
+        ],
         controlName: "autoStart",
         control: commandControls.autoStart,
         run(context) {
@@ -1893,8 +2083,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["autopause", "apause"],
+        aliases: ["autopause", "aps", "apause"],
         description: "Automatically pause the quiz when a player leaves or disconnects if you are host.",
+        category: "Automation",
         usage: ["/autopause"],
         controlName: "autoPause",
         control: commandControls.autoPause,
@@ -1905,7 +2096,9 @@ const commandRegistry = [
     {
         aliases: ["autohost", "ah"],
         description: "Automatically transfer host to the specified player.",
-        usage: ["/autohost [name]"],
+        category: "Automation",
+        usage: ["/autohost [player]"],
+        examples: [["Hibiki", "Give Hibiki host automatically"]],
         controlName: "autoHost",
         control: commandControls.autoHost,
         run(context) {
@@ -1921,7 +2114,9 @@ const commandRegistry = [
     {
         aliases: ["autoinvite", "autoinv"],
         description: "Automatically invite a player to your room when they log in (only friends).",
-        usage: ["/autoinvite [name]"],
+        category: "Automation",
+        usage: ["/autoinvite [friend]"],
+        examples: [["Hibiki", "Invite Hibiki when they log in"]],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length === 0) {
@@ -1935,9 +2130,14 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["autoacceptinvite", "autoaccept", "aai"],
+        aliases: ["autoacceptinvite", "aai", "autoaccept"],
         description: "Automatically accept room invites based on friends, everyone, or your custom list.",
-        usage: ["/autoaccept [option]"],
+        category: "Automation",
+        usage: ["/autoacceptinvite [friends | all | player, ...]"],
+        examples: [
+            ["friends", "Accept invites from friends"],
+            ["Hibiki, Honoka", "Accept only from Hibiki and Honoka"],
+        ],
         controlName: "autoAcceptInvite",
         control: commandControls.autoAcceptInvite,
         run(context) {
@@ -1959,6 +2159,12 @@ const commandRegistry = [
     {
         aliases: ["autojoin"],
         description: "Automatically join a room by ID and optional password.",
+        category: "Automation",
+        usage: ["/autojoin [room ID] [password]"],
+        examples: [
+            ["12345", "Automatically join room 12345"],
+            ["12345 password", "Use password as the room password"],
+        ],
         async run(context) {
             const { args, reply } = context;
             if (args.length === 0) {
@@ -1998,7 +2204,14 @@ const commandRegistry = [
     },
     {
         aliases: ["autoswitch"],
-        description: "Automatically switch between player and spectator.",
+        description: "Switch to player or spectator automatically. Add true for a temporary switch.",
+        category: "Automation",
+        usage: ["/autoswitch [player | spectator] [true | false]"],
+        examples: [
+            ["player", "Switch to player when possible"],
+            ["spectator true", "Switch to spectator temporarily"],
+            ["", "Disable automatic switching"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length === 0) {
@@ -2032,8 +2245,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["autolobby", "autovotelobby", "avl"],
+        aliases: ["autovotelobby", "avl", "autolobby"],
         description: "Automatically vote to return to lobby when the host starts a vote.",
+        category: "Automation",
         usage: ["/autolobby"],
         controlName: "autoVoteLobby",
         control: commandControls.autoVoteLobby,
@@ -2044,6 +2258,12 @@ const commandRegistry = [
     {
         aliases: ["autostatus"],
         description: "Automatically set your profile status to the selected state on log in.",
+        category: "Automation",
+        usage: ["/autostatus [away | do not disturb | offline]"],
+        examples: [
+            ["away", "Set your status to Away on login"],
+            ["", "Return to the default online status"],
+        ],
         controlName: "autoStatus",
         control: commandControls.autoStatus,
         run(context) {
@@ -2054,9 +2274,15 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["autodownloadsong", "autodownloadsongs", "ads"],
-        description: "Automatically download songs (options: mp3, video).",
-        usage: ["/autodownloadsong [text]"],
+        aliases: ["autodownloadsong", "ads"],
+        description: "Automatically download each song in one or more formats.",
+        category: "Automation",
+        usage: ["/autodownloadsong [mp3 | video | 480 | 720, ...]"],
+        examples: [
+            ["mp3", "Download audio only"],
+            ["mp3, 720", "Download audio and 720p video"],
+            ["", "Stop automatic song downloads"],
+        ],
         run(context) {
             const { args, optionsText, reply } = context;
             if (!args.length) {
@@ -2076,15 +2302,21 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["autodownloadjson", "autodownloadjsons", "adj"],
-        description: "Automatically download quiz json files (options: solo, ranked, tour).",
-        usage: ["/autodownloadjson [text]"],
+        aliases: ["autodownloadjson", "adj"],
+        description: "Save quiz results as JSON after all games or selected modes (solo, ranked, tour).",
+        category: "Automation",
+        usage: ["/autodownloadjson [on | off]", "/autodownloadjson <mode, ...>"],
+        examples: [
+            ["on", "Save every game"],
+            ["solo, ranked", "Save solo and ranked games"],
+            ["off", "Stop saving games"],
+        ],
+        controlName: "autoDownloadJson",
         run(context) {
             const { args, optionsText, reply } = context;
             const enabled = getOptionByAlias(downloadBooleanAliases, optionsText);
             if (!args.length || enabled !== undefined) {
-                autoDownloadJson = enabled ? ["all"] : [];
-                return reply(`auto download json ${enabled ? "enabled" : "disabled"}`, true);
+                return applyCommandControl("autoDownloadJson", enabled ? ["all"] : [], context);
             }
             const modes = parseOptionList(optionsText);
             if (
@@ -2093,13 +2325,13 @@ const commandRegistry = [
             ) {
                 return reply("Use on/off or solo, ranked, tour separated by spaces or commas.", true);
             }
-            autoDownloadJson = modes;
-            reply(`auto download json enabled for: ${modes.join(", ")}`, true);
+            applyCommandControl("autoDownloadJson", modes, context);
         },
     },
     {
-        aliases: ["autoshareanswer", "autoshare", "shareanswer", "asa"],
-        description: "Configure automatic sharing of answers.",
+        aliases: ["autoshareanswer", "asa", "shareanswer", "autoshare"],
+        description: "Toggle automatic answer sharing in chat.",
+        category: "Automation",
         run(context) {
             const { reply } = context;
             autoShareAnswer = !autoShareAnswer;
@@ -2109,8 +2341,13 @@ const commandRegistry = [
     },
     {
         aliases: ["countdown", "cd"],
-        description: "Start game after # of seconds.",
+        description: "Start a countdown to the next game or cancel the current countdown.",
+        category: "Room and quiz",
         usage: ["/countdown [seconds]"],
+        examples: [
+            ["10", "Start the game in 10 seconds"],
+            ["", "Cancel an active countdown"],
+        ],
         run(context) {
             const { args, type, reply } = context;
             if (type !== "chat") return;
@@ -2133,7 +2370,9 @@ const commandRegistry = [
     {
         aliases: ["ready"],
         description: "Ready/unready in lobby.",
+        category: "Room and quiz",
         usage: ["/ready"],
+        pickerAvailable: type => type === "chat" && canToggleLobbyReady(),
         run(context) {
             toggleLobbyReady();
         },
@@ -2141,6 +2380,9 @@ const commandRegistry = [
     {
         aliases: ["answer"],
         description: "Submit an answer or fill the answer input.",
+        category: "Room and quiz",
+        usage: ["/answer <answer>"],
+        examples: [["One Piece", "Use One Piece as your answer"]],
         run(context) {
             const { args, argsText } = context;
             if (args.length > 0) {
@@ -2151,7 +2393,9 @@ const commandRegistry = [
     {
         aliases: ["invite", "inv"],
         description: "Invite player to game.",
-        usage: ["/invite [name]"],
+        category: "Room and quiz",
+        usage: ["/invite <player>"],
+        examples: [["Hibiki", "Invite Hibiki to the room"]],
         run(context) {
             const { args, optionsText, reply } = context;
             if (args.length === 0) {
@@ -2174,7 +2418,12 @@ const commandRegistry = [
     {
         aliases: ["spectate", "spec"],
         description: "Change to spectator.",
-        usage: ["/spec"],
+        category: "Room and quiz",
+        usage: ["/spectate [player]"],
+        examples: [
+            ["", "Switch to spectator"],
+            ["Hibiki", "Move Hibiki to spectators as host"],
+        ],
         run(context) {
             if (!lobby.inLobby && !quiz.inQuiz) return;
             if (context.args.length) {
@@ -2191,8 +2440,14 @@ const commandRegistry = [
     },
     {
         aliases: ["join"],
-        description: "Change from spectator to player in lobby.",
-        usage: ["/join", "/join [room ID] [optional password]"],
+        description: "Enter a room by ID or switch from spectator to player in the current lobby.",
+        category: "Room and quiz",
+        usage: ["/join [room ID] [password]"],
+        examples: [
+            ["", "Become a player in the lobby"],
+            ["12345", "Enter room 12345 from the browser"],
+            ["12345 quiz", "Use quiz as the room password"],
+        ],
         run(context) {
             if (context.args.length) {
                 if (inRoom()) return;
@@ -2213,6 +2468,7 @@ const commandRegistry = [
     {
         aliases: ["queue"],
         description: "Join/leave queue.",
+        category: "Room and quiz",
         usage: ["/queue"],
         run(context) {
             gameChat.joinLeaveQueue();
@@ -2221,7 +2477,9 @@ const commandRegistry = [
     {
         aliases: ["host"],
         description: "Promote player to host.",
-        usage: ["/host [name]"],
+        category: "Room and quiz",
+        usage: ["/host <player>"],
+        examples: [["Hibiki", "Make Hibiki the host"]],
         run(context) {
             const name = resolveRoomPlayerArgument(context, { dm: true });
             if (name !== undefined) transferRoomHost(name);
@@ -2230,7 +2488,9 @@ const commandRegistry = [
     {
         aliases: ["kick"],
         description: "Kick player.",
-        usage: ["/kick [name]"],
+        category: "Room and quiz",
+        usage: ["/kick <player>"],
+        examples: [["Hibiki", "Remove Hibiki from the room"]],
         run(context) {
             const name = resolveRoomPlayerArgument(context);
             if (name === undefined) return;
@@ -2243,8 +2503,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["lobby", "lobbyvote", "returntolobby", "lb"],
+        aliases: ["lobby", "lb", "returntolobby"],
         description: "Start return to lobby vote.",
+        category: "Room and quiz",
         usage: ["/lobby"],
         run(context) {
             if (!quiz.inQuiz || !quiz.isHost) return;
@@ -2252,9 +2513,16 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["volume", "vol", "v"],
-        description: "Change volume.",
-        usage: ["/volume [0-100]"],
+        aliases: ["volume", "v", "vol"],
+        description: "Check or change the playback volume.",
+        category: "Playback",
+        usage: ["/volume [0–100 | mute | unmute]"],
+        examples: [
+            ["", "Show current volume"],
+            ["50", "Set volume to 50%"],
+            ["mute", "Mute audio"],
+            ["unmute", "Restore audio"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length > 1) return reply("Use one volume from 0–100, mute, or unmute.", true);
@@ -2277,8 +2545,14 @@ const commandRegistry = [
     },
     {
         aliases: ["quality", "q"],
-        description: "Change video quality to mp3, 480, 720.",
-        usage: ["/quality [text]"],
+        description: "Check or change the playback quality.",
+        category: "Playback",
+        usage: ["/quality [mp3 | 480 | 720]"],
+        examples: [
+            ["", "Show current quality"],
+            ["mp3", "Use audio only"],
+            ["720", "Switch to 720p video"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (!args.length) return reply(qualityController.targetResolution);
@@ -2292,6 +2566,7 @@ const commandRegistry = [
     {
         aliases: ["clear"],
         description: "Clear chat.",
+        category: "Chat",
         usage: ["/clear"],
         run(context) {
             const { type, target } = context;
@@ -2307,18 +2582,18 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["cooppaste", "coop", "cp"],
-        description: "Toggle automatic answer copying in Nexus co-op.",
+        aliases: ["cooppaste", "coop"],
+        description: "Share your quiz answers in room chat and automatically submit answers shared by others.",
+        category: "Automation",
+        controlName: "coopPaste",
         run(context) {
-            const { reply } = context;
-            coopPaste = !coopPaste;
-            saveSettings();
-            reply(`co-op auto answer copy/paste ${coopPaste ? "enabled" : "disabled"}`, true);
+            applyCommandControl("coopPaste", !coopPaste, context);
         },
     },
     {
         aliases: ["dropdown", "dd"],
         description: "Show or hide AMQ anime-name dropdowns.",
+        category: "Room and quiz",
         usage: ["/dropdown"],
         controlName: "dropdown",
         control: commandControls.dropdown,
@@ -2327,8 +2602,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["dropdownspectate", "dropdownspec", "dds"],
+        aliases: ["dropdownspec", "dds", "dropdownspectate"],
         description: "Enable dropdown while spectating.",
+        category: "Room and quiz",
         usage: ["/dropdownspec"],
         run(context) {
             const { reply } = context;
@@ -2342,7 +2618,12 @@ const commandRegistry = [
     {
         aliases: ["password", "pw"],
         description: "Show the room password or set it as host.",
-        usage: ["/password", "/password [new password]"],
+        category: "Room and quiz",
+        usage: ["/password [new password]"],
+        examples: [
+            ["", "Show the current room password"],
+            ["123", "Set the password to 123 as host"],
+        ],
         run(context) {
             if (!context.args.length) return context.reply(`password: ${hostModal.$passwordInput.val()}`);
             if (!lobby.inLobby || !lobby.isHost || lobby.soloMode) {
@@ -2359,6 +2640,7 @@ const commandRegistry = [
     {
         aliases: ["roomid", "lobbyid"],
         description: "Show the current room ID.",
+        category: "Room and quiz",
         async run(context) {
             const { reply } = context;
             if (lobby.inLobby) reply(lobby.gameId);
@@ -2368,6 +2650,7 @@ const commandRegistry = [
     {
         aliases: ["quizid"],
         description: "Show the current quiz ID.",
+        category: "Room and quiz",
         run(context) {
             const { reply } = context;
             reply(String(quiz.quizDescription?.quizId));
@@ -2375,7 +2658,8 @@ const commandRegistry = [
     },
     {
         aliases: ["theme"],
-        description: "Show the current room theme.",
+        description: "In themed quiz, show the description.",
+        category: "Room and quiz",
         run(context) {
             const { args, reply } = context;
             if (args.length === 0) {
@@ -2391,6 +2675,7 @@ const commandRegistry = [
     {
         aliases: ["teamcode", "tc"],
         description: "Show the current team code.",
+        category: "Room and quiz",
         run(context) {
             const { reply } = context;
             if (lobby.inLobby) {
@@ -2403,8 +2688,10 @@ const commandRegistry = [
     },
     {
         aliases: ["dm", "pm"],
-        description: "Direct message a player.",
-        usage: ["/dm [name] [text]"],
+        description: "Send a private message to a player.",
+        category: "Chat",
+        usage: ["/dm <player> <message>"],
+        examples: [["Hibiki Ready?", "Send Hibiki a private message"]],
         run(context) {
             const { args, argsLower } = context;
             if (args.length === 0) {
@@ -2425,6 +2712,12 @@ const commandRegistry = [
     {
         aliases: ["status"],
         description: "Show or change your social status.",
+        category: "Chat",
+        usage: ["/status [online | away | do not disturb | offline]"],
+        examples: [
+            ["", "Show your current status"],
+            ["do not disturb", "Set your status to Do Not Disturb"],
+        ],
         run(context) {
             const { args, argsText, reply } = context;
             if (!args.length) return reply(getSocialStatusText());
@@ -2436,7 +2729,9 @@ const commandRegistry = [
     {
         aliases: ["profile", "prof"],
         description: "Show profile window of any player.",
-        usage: ["/profile [name]"],
+        category: "Chat",
+        usage: ["/profile <player>"],
+        examples: [["Hibiki", "Open Hibiki’s profile"]],
         run(context) {
             const { args } = context;
             if (args[0]) {
@@ -2447,6 +2742,9 @@ const commandRegistry = [
     {
         aliases: ["friend"],
         description: "Send a friend request.",
+        category: "Chat",
+        usage: ["/friend <player>"],
+        examples: [["Hibiki", "Send Hibiki a friend request"]],
         run(context) {
             const name = resolvePlayerArgument(context, { dm: true });
             if (name !== undefined) socialTab.sendFriendRequest(name);
@@ -2455,6 +2753,9 @@ const commandRegistry = [
     {
         aliases: ["unfriend"],
         description: "Remove a friend.",
+        category: "Chat",
+        usage: ["/unfriend <player>"],
+        examples: [["Hibiki", "Remove Hibiki from your friends"]],
         run(context) {
             const name = resolvePlayerArgument(context, { dm: true });
             if (name === undefined) return;
@@ -2465,6 +2766,9 @@ const commandRegistry = [
     {
         aliases: ["block"],
         description: "Block a player.",
+        category: "Chat",
+        usage: ["/block <player>"],
+        examples: [["Hibiki", "Block Hibiki"]],
         run(context) {
             const name = resolvePlayerArgument(context);
             if (name !== undefined) socialTab.blockPlayer(name);
@@ -2473,6 +2777,9 @@ const commandRegistry = [
     {
         aliases: ["unblock"],
         description: "Unblock a player.",
+        category: "Chat",
+        usage: ["/unblock <player>"],
+        examples: [["Hibiki", "Unblock Hibiki"]],
         run(context) {
             const name = resolvePlayerArgument(context);
             if (name !== undefined) socialTab.unblockPlayer(name);
@@ -2481,6 +2788,7 @@ const commandRegistry = [
     {
         aliases: ["blocked"],
         description: "List blocked players.",
+        category: "Chat",
         run(context) {
             const { reply } = context;
             reply(socialTab.blockedPlayers.length ? socialTab.blockedPlayers.join(", ") : "(none)");
@@ -2488,8 +2796,12 @@ const commandRegistry = [
     },
     {
         aliases: ["rules", "gamemode", "gamemodes"],
-        description: "Show list of gamemodes and rules.",
-        usage: ["/rules"],
+        description: "List game modes or look up the rules for one mode.",
+        usage: ["/rules [game mode]"],
+        examples: [
+            ["", "List game modes"],
+            ["spy", "Show the Spy rules"],
+        ],
         run(context) {
             replyLookup(context, rules);
         },
@@ -2497,14 +2809,19 @@ const commandRegistry = [
     {
         aliases: ["script", "scripts"],
         description: "Find an install link for a userscript.",
+        usage: ["/script [script name]"],
+        examples: [["megacommands", "Find the Mega Commands install link"]],
         run(context) {
             replyLookup(context, scripts);
         },
     },
     {
         aliases: ["info"],
-        description: "Show list of external utilities.",
-        usage: ["/info"],
+        description: "List external utilities or look up a specific tool.",
+        usage: ["/info [utility]"],
+        examples: [
+            ["", "List available utilities"],
+        ],
         run(context) {
             replyLookup(context, info);
         },
@@ -2512,6 +2829,7 @@ const commandRegistry = [
     {
         aliases: ["start"],
         description: "Start the game or a Nexus dungeon.",
+        category: "Room and quiz",
         run(context) {
             if (lobby.inLobby && lobby.isHost) {
                 lobby.fireMainButtonEvent(true);
@@ -2528,6 +2846,7 @@ const commandRegistry = [
     {
         aliases: ["leave"],
         description: "Leave room.",
+        category: "Room and quiz",
         usage: ["/leave"],
         run(context) {
             if (!inRoom()) return;
@@ -2537,8 +2856,13 @@ const commandRegistry = [
     },
     {
         aliases: ["rejoin"],
-        description: "Leave and rejoin the room you're in after # of seconds.",
+        description: "Leave the current room and rejoin after an optional delay.",
+        category: "Room and quiz",
         usage: ["/rejoin [seconds]"],
+        examples: [
+            ["", "Rejoin immediately"],
+            ["5", "Wait 5 seconds before rejoining"],
+        ],
         run(context) {
             if (context.args.length > 1) return context.reply("Use one nonnegative rejoin delay.", true);
             const { args, argsLower, reply } = context;
@@ -2574,8 +2898,10 @@ const commandRegistry = [
     },
     {
         aliases: ["alien"],
-        description: "Set # of aliens for alien gamemode.",
-        usage: ["/alien [number]"],
+        description: "Set the number of aliens for Alien mode.",
+        category: "Room settings",
+        usage: ["/alien <count>"],
+        examples: [["2", "Use 2 aliens"]],
         run(context) {
             if (context.args.length !== 1) return context.reply("Use one positive alien count.", true);
             const { argsLower, reply } = context;
@@ -2599,8 +2925,13 @@ const commandRegistry = [
     },
     {
         aliases: ["background", "bg", "wallpaper"],
-        description: "Change the background.",
-        usage: ["/background [url]"],
+        description: "Change the background using an image URL.",
+        usage: ["/background [image URL | link]"],
+        examples: [
+            ["https://example.com/bg.jpg", "Use an image from a URL"],
+            ["link", "Show the saved image URL"],
+            ["", "Restore the default background"],
+        ],
         run(context) {
             const { args, argsLower, argsText, reply } = context;
             if (args.length === 0) {
@@ -2621,6 +2952,13 @@ const commandRegistry = [
     {
         aliases: ["nexus"],
         description: "Set the Nexus city background to automatic, daytime, or nighttime.",
+        category: "Nexus",
+        usage: ["/nexus <auto | day | night>"],
+        examples: [
+            ["day", "Use the daytime background"],
+            ["auto", "Restore automatic lighting"],
+        ],
+        pickerAvailable: type => type === "nexus",
         run(context) {
             const { args, argsLower } = context;
             if (args.length === 1) {
@@ -2642,6 +2980,12 @@ const commandRegistry = [
     {
         aliases: ["detect"],
         description: "Configure room browser alerts for specific players and invisible friends.",
+        usage: ["/detect [player | invisible | disable]"],
+        examples: [
+            ["Hibiki", "Toggle room alerts for Hibiki"],
+            ["invisible", "Watch for invisible friends"],
+            ["disable", "Turn detection off"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length === 0) {
@@ -2677,6 +3021,7 @@ const commandRegistry = [
     {
         aliases: ["onlinefriends"],
         description: "List online friends.",
+        category: "Chat",
         async run(context) {
             const status = await fetchFriendPresence();
             context.reply(status.online.join(", "));
@@ -2685,6 +3030,9 @@ const commandRegistry = [
     {
         aliases: ["online"],
         description: "Show the online status of a player.",
+        category: "Chat",
+        usage: ["/online <player>"],
+        examples: [["Hibiki", "Check whether Hibiki is online"]],
         async run(context) {
             const { args, argsLower, reply } = context;
             if (args.length !== 1) return;
@@ -2695,6 +3043,7 @@ const commandRegistry = [
     {
         aliases: ["invisible"],
         description: "Show invisible friends.",
+        category: "Chat",
         usage: ["/invisible"],
         async run(context) {
             const status = await fetchFriendPresence();
@@ -2705,6 +3054,11 @@ const commandRegistry = [
         aliases: ["count"],
         description: "Count friends, scripts, currencies, avatars, emotes, languages, or anime list entries.",
         usage: countUsage,
+        examples: [
+            ["friends", "Count all friends"],
+            ["online friends", "Count friends online now"],
+            ["scripts", "Count installed scripts"],
+        ],
         async run(context) {
             const { args, argsLower, optionsText, reply } = context;
             const first = countOptionMap.get(argsLower[0]);
@@ -2720,8 +3074,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["fil", "fiq", "fig", "fir", "friendsinlobby", "friendsinquiz", "friendsingame", "friendsinroom"],
+        aliases: ["friendsinroom", "fir"],
         description: "List friends in a lobby, quiz, game, or room.",
+        category: "Chat",
         run(context) {
             const { reply } = context;
             if (lobby.inLobby) {
@@ -2737,7 +3092,9 @@ const commandRegistry = [
     {
         aliases: ["startvote"],
         description: "Start a vote with a list of options (separate with commas).",
-        usage: ["/startvote [list]"],
+        category: "Chat",
+        usage: ["/startvote <option, option, ...>"],
+        examples: [["Easy, Medium, Hard", "Start a poll with three options"]],
         run(context) {
             const { args, argsText, type, reply } = context;
             if (type !== "chat" || args.length === 0) return;
@@ -2756,6 +3113,7 @@ const commandRegistry = [
     {
         aliases: ["stopvote", "endvote"],
         description: "Stop the vote and print results.",
+        category: "Chat",
         usage: ["/stopvote"],
         run(context) {
             const { reply } = context;
@@ -2775,9 +3133,13 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["alert", "alerts"],
+        aliases: ["alerts", "alert"],
         description: "Toggle alerts.",
-        usage: ["/alerts", "/alerts [on|off]"],
+        usage: ["/alerts [on | off]"],
+        examples: [
+            ["", "Toggle alerts"],
+            ["off", "Disable alerts"],
+        ],
         run(context) {
             const { args, argsLower, reply, local } = context;
             if (args.length === 0) {
@@ -2798,18 +3160,17 @@ const commandRegistry = [
     },
     {
         aliases: ["printloot"],
-        description: "Toggle printing Nexus loot in chat.",
+        description: "Show your collected Battle Royale loot in chat after the collection phase.",
+        category: "Room and quiz",
+        controlName: "printLoot",
         run(context) {
-            const { reply } = context;
-            printLoot = !printLoot;
-            saveSettings();
-            reply(`print loot ${printLoot ? "enabled" : "disabled"}`, true);
-            $("#mcPrintLootCheckbox").prop("checked", printLoot);
+            applyCommandControl("printLoot", !printLoot, context);
         },
     },
     {
         aliases: ["selfdm"],
         description: "Toggle opening your own DM on login.",
+        category: "Chat",
         run(context) {
             const { reply } = context;
             selfDM = !selfDM;
@@ -2819,7 +3180,7 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["profilebuttons", "enableallprofilebuttons"],
+        aliases: ["profilebuttons"],
         description: "Toggle all player profile buttons.",
         run(context) {
             const { reply } = context;
@@ -2831,7 +3192,8 @@ const commandRegistry = [
     },
     {
         aliases: ["continuesample"],
-        description: "Continue playing song sample point during replay phase",
+        description: "Continue the song from its current position during the replay phase.",
+        category: "Playback",
         usage: ["/continuesample"],
         controlName: "continueSample",
         control: commandControls.continueSample,
@@ -2842,6 +3204,7 @@ const commandRegistry = [
     {
         aliases: ["loopvideo"],
         description: "Loop the current song indefinitely during quiz.",
+        category: "Playback",
         usage: ["/loopvideo"],
         controlName: "loopVideo",
         control: commandControls.loopVideo,
@@ -2852,7 +3215,14 @@ const commandRegistry = [
     {
         aliases: ["video"],
         description: "Control local video playback, speed, looping, and show video information.",
+        category: "Playback",
         usage: videoUsage,
+        examples: [
+            ["replay 5", "Replay from the 5-second mark"],
+            ["speed 1.25", "Play at 1.25× speed"],
+            ["loop", "Toggle looping"],
+            ["resolution", "Show the video resolution"],
+        ],
         run(context) {
             if (!context.args.length) return context.reply(videoHelp, true);
             const operation = videoOptionMap.get(context.argsLower[0]);
@@ -2867,6 +3237,7 @@ const commandRegistry = [
     {
         aliases: ["hideplayers", "hp"],
         description: "Hide or show lobby and quiz players locally.",
+        category: "Room and quiz",
         run(context) {
             const { reply } = context;
             hidePlayers = !hidePlayers;
@@ -2884,7 +3255,12 @@ const commandRegistry = [
     },
     {
         aliases: ["localstorage", "ls"],
-        description: "Inspect, set, remove, or download local storage data.",
+        description: "List, import or export local storage. The clear option immediately deletes all local storage for AMQ and installed scripts.",
+        usage: ["/localstorage [import | export | clear]"],
+        examples: [
+            ["", "List stored keys in chat"],
+            ["export", "Download a copy of local storage"],
+        ],
         run(context) {
             const { args, argsLower, reply, local } = context;
             if (args.length === 0) {
@@ -2911,7 +3287,11 @@ const commandRegistry = [
     {
         aliases: ["persist"],
         description: "Configure which command settings persist between sessions.",
-        usage: ["/persist", "/persist [setting]", "/persist [setting] [true|false]"],
+        usage: ["/persist [setting] [true | false]"],
+        examples: [
+            ["", "List persistence settings"],
+            ["autoReady true", "Remember Auto Ready between sessions"],
+        ],
         run(context) {
             const { args, argsLower, reply, local } = context;
             if (!args.length) {
@@ -2936,8 +3316,12 @@ const commandRegistry = [
     },
     {
         aliases: ["commands"],
-        description: "Turn this script on or off.",
-        usage: ["/commands [on|off]"],
+        description: "Check or change command settings. The clear option removes this script’s saved settings.",
+        usage: ["/commands [on | off | link | version | auto | clear]", "/commands prefix [prefix]"],
+        examples: [
+            ["version", "Show the script version"],
+            ["prefix !", "Use ! as your command prefix"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (args.length === 0) {
@@ -2966,8 +3350,7 @@ const commandRegistry = [
             }
             else if (argsLower[0] === "prefix") {
                 if (argsLower[1] && argsLower[1].length <= 2) {
-                    commandPrefix = argsLower[1];
-                    saveSettings();
+                    setCommandPrefix(argsLower[1]);
                     reply(`Command prefix set to ${commandPrefix}`, true);
                 }
             }
@@ -2975,8 +3358,9 @@ const commandRegistry = [
     },
     {
         aliases: ["version"],
-        description: "Check the version of this script.",
-        usage: ["/version"],
+        description: "Check this script’s version or look up another installed script.",
+        usage: ["/version [script name]"],
+        examples: [["", "Show this script’s version"]],
         run(context) {
             const { args, optionsText, reply } = context;
             if (args.length === 0) {
@@ -2989,7 +3373,8 @@ const commandRegistry = [
     },
     {
         aliases: ["remove"],
-        description: "Hide popovers.",
+        description: "Hide open popovers.",
+        usage: ["/remove popovers"],
         run(context) {
             const { args, argsLower } = context;
             if (args.length === 1) {
@@ -3001,7 +3386,10 @@ const commandRegistry = [
     },
     {
         aliases: ["color", "colour"],
-        description: "Show or change chat name colors.",
+        description: "Show a saved chat name color.",
+        category: "Chat",
+        usage: ["/color <self | friend | blocked>"],
+        examples: [["friend", "Show the saved color for friends"]],
         run(context) {
             const { argsLower, reply } = context;
             if (!Object.hasOwn(chatColorKeys, argsLower[0])) return;
@@ -3014,6 +3402,8 @@ const commandRegistry = [
     {
         aliases: ["genreid"],
         description: "Look up a genre name by ID.",
+        usage: ["/genreid <genre ID>"],
+        examples: [["1", "Find the genre with ID 1"]],
         run(context) {
             const matches = resolveNameOrIdList(context, idTranslator.genreNames);
             if (matches) context.reply(matches.map(result => `${result.name}: ${result.id}`).join(", "));
@@ -3022,6 +3412,8 @@ const commandRegistry = [
     {
         aliases: ["tagid"],
         description: "Look up a tag name by ID.",
+        usage: ["/tagid <tag ID>"],
+        examples: [["1", "Find the tag with ID 1"]],
         run(context) {
             const matches = resolveNameOrIdList(context, idTranslator.tagNames);
             if (matches) context.reply(matches.map(result => `${result.name}: ${result.id}`).join(", "));
@@ -3029,14 +3421,18 @@ const commandRegistry = [
     },
     {
         aliases: ["artistid"],
-        description: "Look up a song artist by ID.",
+        description: "Look up an artist by ID.",
+        usage: ["/artistid <artist ID>"],
+        examples: [["1", "Find the artist with ID 1"]],
         run(context) {
             return replyWithArtistOrGroupName(context, "artist");
         },
     },
     {
         aliases: ["groupid"],
-        description: "Look up a song group by ID.",
+        description: "Look up an artist group by ID.",
+        usage: ["/groupid <group ID>"],
+        examples: [["1", "Find the group with ID 1"]],
         run(context) {
             return replyWithArtistOrGroupName(context, "group");
         },
@@ -3044,6 +3440,8 @@ const commandRegistry = [
     {
         aliases: ["animeinfo"],
         description: "Log extended anime information for an ANN anime ID to the console.",
+        usage: ["/animeinfo <ANN anime ID>"],
+        examples: [["13", "Log anime details to the console"]],
         async run(context) {
             if (context.args.length !== 1) return context.reply("Use one positive ANN anime ID.", true);
             const { args } = context;
@@ -3057,6 +3455,8 @@ const commandRegistry = [
     {
         aliases: ["songinfo", "annsongid"],
         description: "Log extended song information for an ANN song ID to the console.",
+        usage: ["/songinfo <ANN song ID>"],
+        examples: [["42", "Log song details to the console"]],
         async run(context) {
             if (context.args.length !== 1) return context.reply("Use one positive ANN song ID.", true);
             const { args } = context;
@@ -3068,9 +3468,16 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["list", "animelist"],
-        description: "Change your AniList, MyAnimeList, Kitsu, or AnimeOshi list and optional included statuses.",
+        aliases: ["animelist", "list"],
+        description: "Use a for AniList, m for MyAnimeList, k for Kitsu or o for AnimeOshi. Optionally filter by watch status.",
+        category: "Anime lists",
         usage: animeListUsage,
+        examples: [
+            ["a Hibiki wc", "Use Hibiki’s watching and completed AniList entries"],
+            ["m Hibiki all", "Include all MyAnimeList statuses"],
+            ["status", "Show list settings"],
+            ["off", "Disable the list"],
+        ],
         async run(context) {
             const { args, argsLower, reply } = context;
             if (!args.length) return reply(animeListHelp, true);
@@ -3094,8 +3501,15 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["animestatuscheckbox", "animestatus", "asc"],
-        description: "Show or set the included anime list statuses.",
+        aliases: ["animestatuscheckbox", "asc", "animestatus"],
+        description: "Choose watching (w), completed (c), on hold (h), dropped (d) or planning (p). Combine letters to include multiple statuses.",
+        category: "Anime lists",
+        usage: ["/animestatuscheckbox [wchdp | all | none]"],
+        examples: [
+            ["wc", "Include watching and completed"],
+            ["all", "Include every status"],
+            ["", "Show selected statuses"],
+        ],
         run(context) {
             const { args, argsLower, reply } = context;
             if (!args.length) {
@@ -3110,7 +3524,8 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["dq", "daily", "dailies", "dailyquest", "dailyquests"],
+        aliases: ["dailyquest", "dq", "daily", "dailies", "dailyquests"],
+        hiddenFromCommandLists: true,
         description: "Configure settings and auto throw for daily quests.",
         async run(context) {
             const quest = selectDailyQuest(context);
@@ -3120,6 +3535,7 @@ const commandRegistry = [
     },
     {
         aliases: ["dqg"],
+        hiddenFromCommandLists: true,
         description: "Find an anime matching daily quest genres.",
         run(context) {
             const { args, optionsText, reply, local } = context;
@@ -3149,6 +3565,7 @@ const commandRegistry = [
     },
     {
         aliases: ["dqa"],
+        hiddenFromCommandLists: true,
         description: "Configure settings and auto throw for a specific anime.",
         async run(context) {
             const { args, optionsText, reply } = context;
@@ -3183,8 +3600,9 @@ const commandRegistry = [
         },
     },
     {
-        aliases: ["ds", "sd"],
+        aliases: ["defaultsettings", "ds", "sd"],
         description: "Reset to default settings.",
+        category: "Room settings",
         usage: ["/ds"],
         run(context) {
             const settings = createDefaultGameSettingsPatch();
@@ -3194,6 +3612,12 @@ const commandRegistry = [
     {
         aliases: ["settings"],
         description: "Reset game settings or match them to an anime using its AniList ID.",
+        category: "Room settings",
+        usage: ["/settings <default | AniList ID>"],
+        examples: [
+            ["default", "Restore default game settings"],
+            ["21", "Match settings to AniList entry 21"],
+        ],
         async run(context) {
             if (context.args.length > 1) {
                 return context.reply("Use /settings default or /settings [positive AniList ID].", true);
@@ -3240,7 +3664,9 @@ const commandRegistry = [
     },
     {
         aliases: ["anilist"],
-        description: "Look up an AniList anime ID.",
+        description: "Find an anime title by its AniList ID.",
+        usage: ["/anilist <AniList ID>"],
+        examples: [["21", "Look up anime 21 on AniList"]],
         async run(context) {
             if (context.args.length !== 1) return context.reply("Use one positive AniList ID.", true);
             const { args, reply } = context;
@@ -3253,7 +3679,10 @@ const commandRegistry = [
     },
     {
         aliases: ["malclientid", "malapikey"],
-        description: "Configure the MyAnimeList API client ID.",
+        description: "Check or set the MyAnimeList API client ID.",
+        category: "Anime lists",
+        usage: ["/malclientid [client ID]"],
+        examples: [["", "Check the configured client ID"]],
         run(context) {
             const { args, argsText, reply } = context;
             if (args.length === 0) {
@@ -3268,15 +3697,19 @@ const commandRegistry = [
     },
     {
         aliases: ["lookup"],
-        description: "Find anime names matching an underscore pattern.",
+        hiddenFromCommandLists: true,
+        description: "Search anime titles using an underscore for each missing character.",
+        usage: ["/lookup <pattern>"],
+        examples: [["n_r_to", "Match anime names with missing letters"]],
         run(context) {
             const { args, optionsText, reply } = context;
             if (args.length === 0) return;
-            if (!animeListLower.length) return reply("missing autocomplete", true);
+            const { lowerNames } = getAnimeAutocompleteIndex();
+            if (!lowerNames.length) return reply("missing autocomplete", true);
             const query = optionsText;
             if (!query.includes("_")) return;
             const re = createLookupPattern(query);
-            const results = animeListLower.filter((anime) => re.test(anime));
+            const results = lowerNames.filter((anime) => re.test(anime));
             if (results.length === 0) {
                 reply("no results");
             }
@@ -3292,6 +3725,7 @@ const commandRegistry = [
     },
     {
         aliases: ["sourcenode", "sn"],
+        hiddenFromCommandLists: true,
         description: "Inspect, start, or stop the Web Audio source node.",
         run(context) {
             const { args, argsLower, reply } = context;
@@ -3312,6 +3746,7 @@ const commandRegistry = [
     {
         aliases: ["reverse", "reverseaudio"],
         description: "Reverse audio playback.",
+        category: "Playback",
         usage: ["/reverse"],
         run(context) {
             const { reply } = context;
@@ -3321,8 +3756,14 @@ const commandRegistry = [
     },
     {
         aliases: ["pitch"],
-        description: "Pitch shift audio (disable with no value).",
+        description: "Change the audio pitch with a positive multiplier.",
+        category: "Playback",
         usage: ["/pitch [multiplier]"],
+        examples: [
+            ["1.2", "Raise the pitch"],
+            ["0.8", "Lower the pitch"],
+            ["", "Reset pitch"],
+        ],
         run(context) {
             if (context.args.length > 1) {
                 return context.reply("Use one positive pitch multiplier, or no argument to disable.", true);
@@ -3347,6 +3788,18 @@ const commandRegistry = [
     }
 ];
 const commandRouter = new Map(commandRegistry.flatMap(entry => entry.aliases.map(alias => [alias, entry])));
+
+const voteCommand = {
+    aliases: ["vote"],
+    description: "Cast a vote in the active chat poll using the option number or its unique label.",
+    usage: ["/vote <number or label>"],
+    examples: [
+        ["2", "Vote for the second option"],
+        ["Hard", "Vote by unique label"],
+    ],
+    category: "Chat",
+    prefix: "/",
+};
 
 // Restore preferences and create runtime state before startup
 function initializeState() {
@@ -3373,6 +3826,7 @@ function initializeState() {
     autoVoteSkip = cloneInitialSetting("autoVoteSkip");
     backgroundURL = cloneInitialSetting("backgroundURL");
     commandPrefix = cloneInitialSetting("commandPrefix");
+    commandPickerEnabled = cloneInitialSetting("commandPickerEnabled");
     commands = cloneInitialSetting("commands");
     continueSample = cloneInitialSetting("continueSample");
     coopPaste = cloneInitialSetting("coopPaste");
@@ -3401,7 +3855,10 @@ function initializeState() {
     hotkeyController = new HotkeyController({
         actions: hotkeyActions,
         savedBindings: cloneInitialSetting("hotKeys"),
-        onChange: saveSettings
+        onChange: () => {
+            saveSettings();
+            updateSharedHotkeys();
+        }
     });
     incomingDMRegistry = createIncomingDMRegistry();
     incomingDMRouter = new Map(incomingDMRegistry.flatMap(entry => entry.aliases.map(alias => [alias, entry])));
@@ -3412,7 +3869,6 @@ function initializeState() {
     reorderDrag = null;
     reorderRefreshTimer = null;
     reorderRefreshPending = false;
-    helpText = getCommandHelpText();
 }
 
 // === Startup and game event binding ===
@@ -3468,6 +3924,7 @@ function setup() {
     bindQuizUiEvents();
     observeProfileButtons();
     createCommandWindow();
+    setupCommandPicker();
     window.addEventListener("amq:highlight-friends-changed", refreshHighlightColors);
     registerScriptInfo();
     joinStartupRoom();
@@ -3559,6 +4016,10 @@ function createStoredSettingSchema() {
         commandPrefix: {
             default: "/",
             decode: value => validCommandPrefix(value) ? value : undefined,
+        },
+        commandPickerEnabled: {
+            default: true,
+            decode: decodeSavedBoolean,
         },
         commands: {
             default: true,
@@ -3786,6 +4247,13 @@ function createIncomingDMRegistry() {
             },
         },
         {
+            aliases: ["forceautocomplete", "fac"],
+            description: "Show the number of anime names in the loaded autocomplete list.",
+            run(context) {
+                context.reply(`${autoCompleteController.list.length} anime`);
+            },
+        },
+        {
             aliases: ["forcestatus", "fs"],
             description: "Show the current social status.",
             run(context) {
@@ -3838,6 +4306,13 @@ function createForceAllRegistry() {
             description: "Count installed scripts.",
             run(context) {
                 context.reply($("#installedListContainer h4").length);
+            },
+        },
+        {
+            aliases: ["autocomplete"],
+            description: "Show the number of anime names in the loaded autocomplete list.",
+            run(context) {
+                context.reply(`${autoCompleteController.list.length} anime`);
             },
         },
         {
@@ -3943,107 +4418,6 @@ function createReorderEditors() {
             keys: new WeakMap()
         },
     };
-}
-
-// Provide the command help text without mixing it into initialization
-function getCommandHelpText() {
-    return `
-GAME SETTINGS
-/size [2-40]              change room size
-/type [oei]               change song types
-/random                   change selection type to random
-/unwatched                change selection type to unwatched
-/watched                  change selection type to watched
-/time [1-60]              change song guess time
-/extratime [0-15]         change song guess extra time
-/sample [low] [high]      change start sample point
-/lives [1-5]              change number of lives
-/team [1-8]               change team size
-/songs [5-100]            change number of songs
-/dif [low] [high]         change difficulty
-/vintage [text]           change vintage
-/genre [text]             change genre
-/tag [text]               change tags
-/loot [size] [time]       change to looting mode with inventory size and looting time
-/boss [lives] [powerups] [maxsongs]  change to boss mode
-/hint                     change to hint mode
-/year [low] [high]        change year filter
-/season [text]            change season filter (winter, spring, summer, fall)
-/ds                       reset to default settings
-
-IN GAME/LOBBY
-/autoskip                 automatically vote skip at the beginning of each song
-/autoskip [seconds]       automatically vote skip after # of seconds
-/autoskip valid           automatically vote skip after first valid team answer
-/autokey                  automatically submit answer on each key press
-/autothrow [text]         automatically send answer at the beginning of each song
-/autocopy [name]          automatically copy a team member's answer
-/automute [seconds]       automatically mute sound during quiz after # of seconds
-/autounmute [seconds]     automatically unmute sound during quiz after # of seconds
-/automutetoggle [list]    start unmuted and automatically toggle mute over a list of # of seconds
-/automuterandom [time]    automatically mute a random time interval during guess phase
-/autounmuterandom [time]  automatically unmute a random time interval during guess phase
-/autohint [type]          automatically request a hint in hint mode
-/autoready                automatically ready up in lobby
-/autostart                automatically start the game when everyone is ready if you are host
-/autopause                automatically pause the quiz when a player leaves or disconnects if you are host
-/autohost [name]          automatically promote player to host if you are the current host
-/autoinvite [name]        automatically invite a player to your room when they log in (only friends)
-/autoaccept [option]      automatically accept game invites (options: friends, all)
-/autolobby                automatically vote return to lobby when host starts a vote
-/autojoin [id] [password] automatically join a room by ID
-/autodownloadsong [text]  automatically download songs (options: mp3, video)
-/autodownloadjson [text]  automatically download quiz JSON files (options: solo, ranked, tour)
-/ready                    ready/unready in lobby
-/invite [name]            invite player to game
-/host [name]              promote player to host
-/kick [name]              kick player
-/skip                     vote skip on current song
-/pause                    pause/unpause game
-/lobby                    start return to lobby vote
-/leave                    leave room
-/rejoin [seconds]         leave and rejoin the room you're in after # of seconds
-/spec                     change to spectator
-/join                     change from spectator to player in lobby
-/queue                    join/leave queue
-/volume [0-100]           change volume
-/quality [text]           change video quality to mp3, 480, 720
-/countdown [seconds]      start game after # of seconds
-/dropdown                 enable/disable anime dropdowns
-/dropdownspec             enable dropdown while spectating
-/video speed [number]     change client-side song playback speed (0.0625 - 16)
-/mutereplay               auto mute during the replay phase
-/mutesubmit               auto mute after answer submit
-/continuesample           continue sample after answer reveal instead of resetting
-/loopvideo                loop the video when it ends
-/reverse                  reverse audio playback
-/pitch [multiplier]       pitch shift audio (disable with no value)
-/alien [number]           set # of aliens for alien gamemode
-
-OTHER
-/roll                     roll number, player, teammate, playerteam, spectator
-/shuffle [list]           shuffle a list of anything (separate with commas)
-/startvote [list]         start a vote with a list of options (separate with commas)
-/stopvote                 stop the vote and print results
-/calc [expression]        calculate a math expression
-/list [a|m|k|o] [name]    change anime list
-/list off                 clear anime list
-/rules                    show list of gamemodes and rules
-/info                     show list of external utilities
-/clear                    clear chat
-/dm [name] [text]         direct message a player
-/profile [name]           show profile window of any player
-/password                 reveal private room password
-/invisible                show invisible friends
-/background [url]         change the background
-/logout                   log out
-/relog                    log out, log in, and auto join the room you were in
-/alerts [type]            toggle alerts
-/noafkkick                prevent disconnects and host removal for being idle
-/animatedavatars [on|off] toggle avatar animations or show static poses
-/version                  check the version of this script
-/commands [on|off]        turn this script on or off
-`;
 }
 
 // === Stored setting normalization and persistence ===
@@ -4440,6 +4814,7 @@ function saveSettings() {
         settings.backgroundURL = backgroundURL;
         settings.commandPersist = commandPersist;
         settings.commandPrefix = commandPrefix;
+        settings.commandPickerEnabled = commandPickerEnabled;
         settings.enableAllProfileButtons = enableAllProfileButtons;
         settings.hotKeys = hotkeyController.bindings;
         settings.lastUsedVersion = GM_info.script.version;
@@ -4917,6 +5292,16 @@ function resolveNameOrIdList(context, names) {
     return [...new Map(results.map(result => [result.id, result])).values()];
 }
 
+// Update the prefix input and Active tab command labels when the prefix changes
+function setCommandPrefix(prefix) {
+    commandPrefix = prefix;
+    $("#mcCommandPrefixInput").val(prefix);
+    for (const { $command, entry } of activeCommandViews.values()) {
+        $command.text((entry.prefix ?? prefix) + entry.aliases[0]);
+    }
+    saveSettings();
+}
+
 // Require a stable nonempty prefix that can be recognized again after reloading settings
 function validCommandPrefix(value) {
     return typeof value === "string" && value.length >= 1 && value.length <= 2 && !/\s/.test(value);
@@ -5029,6 +5414,39 @@ function parseTimedAnswer(context, choice) {
     const time = parseTimeListMs(timing);
     if (!time || !answer.trim()) return;
     return { time, answer: choice ? answer.trim() : answer };
+}
+
+// Apply any of the four auto-throw commands to the shared answer automation
+function runAutoThrowCommand(context, mode) {
+    const { args, argsText, reply } = context;
+    if (!args.length) {
+        return applyCommandControl("autoThrow", { time: [], text: null, multichoice: null }, context);
+    }
+    if (mode === "text") {
+        const text = translateShortcodeToUnicode(argsText).text;
+        return applyCommandControl("autoThrow", { time: [0], text, multichoice: null }, context, () => `auto throwing: ${text}`);
+    }
+    if (mode === "choice") {
+        const multichoice = parseMultichoiceAnswer(argsText);
+        if (args.length !== 1 || multichoice === undefined) return reply("Choose 1–4 or random.", true);
+        return applyCommandControl("autoThrow", { time: [100], text: null, multichoice }, context,
+            () => `auto throwing multichoice item: ${multichoice}`);
+    }
+
+    const parsed = parseTimedAnswer(context, mode === "timedChoice");
+    if (!parsed) return reply("Use one nonnegative time or an ordered range, followed by text or a choice.", true);
+
+    const { time, answer } = parsed;
+    const seconds = time.map(value => value / 1000).join("-");
+    if (mode === "timedText") {
+        const text = translateShortcodeToUnicode(answer).text;
+        return applyCommandControl("autoThrow", { time, text, multichoice: null }, context,
+            () => `auto throwing: ${text} after ${seconds} seconds`);
+    }
+    const multichoice = parseMultichoiceAnswer(answer);
+    if (multichoice === undefined) return reply("Choose 1–4 or random.", true);
+    return applyCommandControl("autoThrow", { time, text: null, multichoice }, context,
+        () => `auto throwing multichoice item: ${multichoice} after ${seconds} seconds`);
 }
 
 // Validate one mute mode into the shared, mutually exclusive automation state
@@ -5618,9 +6036,14 @@ async function parseCommand(messageText, type, target) {
 }
 
 // Actions shared by personal commands and remote handlers
+// Check whether the current player can change their ready status
+function canToggleLobbyReady() {
+    return lobby.inLobby && !lobby.isHost && !lobby.isSpectator && !isQuizOfTheDay();
+}
+
 // Toggle ready only when you are a player in an eligible lobby
 function toggleLobbyReady() {
-    if (lobby.inLobby && !lobby.isHost && !lobby.isSpectator && !isQuizOfTheDay()) {
+    if (canToggleLobbyReady()) {
         lobby.fireMainButtonEvent();
     }
 }
@@ -5863,12 +6286,12 @@ function refreshHighlightColors() {
     customColorGroupIndex = buildCustomColorGroupIndex(customColors);
 }
 
-// Set command status buttons to enabled or disabled
-function renderActiveToggle($element, enabled, unavailableReason) {
+// Show the current switch state or the reason the command is unavailable
+function renderActiveToggle($element, enabled, unavailableReason, title = "") {
     const unavailable = Boolean(unavailableReason);
     $element.toggleClass("mcActiveButtonEnabled", Boolean(enabled) && !unavailable)
         .toggleClass("mcActiveButtonUnavailable", unavailable)
-        .attr("title", unavailableReason ?? "")
+        .attr("title", unavailableReason ?? title + (enabled ? " (On)" : " (Off)"))
         .text(unavailable ? "—" : enabled ? "On" : "Off");
 }
 
@@ -5942,6 +6365,350 @@ function readTimeInputMs($input, limit = 2, options) {
     return parseTimeListMs(value || "0", limit, options);
 }
 
+// === Chat command picker ===
+
+// Find visible commands by their primary names and aliases, with exact matches first
+function getCommandPickerEntries(query, type) {
+    const isAvailable = entry => !entry.hiddenFromCommandLists
+        && (commands || entry === voteCommand || entry.aliases[0] === "commands")
+        && (!entry.pickerAvailable || entry.pickerAvailable(type));
+    if (!query) {
+        return ["volume", "skip", "ready", "nexus", "roll", "dropdown", "commands"]
+            .map(name => commandRouter.get(name))
+            .concat(voteCommand)
+            .filter(isAvailable);
+    }
+
+    const exact = query === voteCommand.aliases[0] ? voteCommand : commandRouter.get(query);
+    const names = [];
+    const aliases = [];
+    for (const entry of [...commandRegistry, voteCommand]) {
+        if (entry === exact || !isAvailable(entry)) continue;
+        if (entry.aliases[0].startsWith(query)) names.push(entry);
+        else if (entry.aliases.some(alias => alias.startsWith(query))) aliases.push(entry);
+    }
+    if (exact && isAvailable(exact)) names.unshift(exact);
+    return names.concat(aliases);
+}
+
+// Mount an anchored command list and usage preview for the two chat inputs
+function setupCommandPicker() {
+    const $picker = $(/*html*/`
+        <div class="mcCommandPicker" hidden>
+            <div class="mcCommandPickerBody">
+                <div class="mcCommandPickerList"></div>
+                <div class="mcCommandPickerDetail"></div>
+            </div>
+            <div class="mcCommandPickerKeys">
+                <span>↑ ↓ Navigate</span><span>Tab Insert</span><span>Esc Close</span>
+            </div>
+        </div>
+    `).appendTo(document.body);
+    const $list = $picker.find(".mcCommandPickerList");
+    const $detail = $picker.find(".mcCommandPickerDetail");
+    let activeInput = null;
+    let draft = "";
+    let entries = [];
+    let selected = 0;
+
+    function close() {
+        activeInput = null;
+        $picker.prop("hidden", true);
+    }
+
+    function position() {
+        if (!activeInput) return;
+        const rect = activeInput.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return close();
+        const margin = 8;
+        const gap = 5;
+        const width = Math.min(460, document.documentElement.clientWidth - margin * 2);
+        const left = Math.max(margin, Math.min(rect.left, document.documentElement.clientWidth - width - margin));
+        const above = rect.top - gap - margin;
+        const below = window.innerHeight - rect.bottom - gap - margin;
+        const openAbove = above >= 255 || above >= below;
+        $picker.css({
+            width,
+            left,
+            maxHeight: Math.min(320, Math.max(0, openAbove ? above : below)),
+            top: openAbove ? "auto" : rect.bottom + gap,
+            bottom: openAbove ? window.innerHeight - rect.top + gap : "auto"
+        });
+    }
+
+    function insert(value) {
+        const input = activeInput;
+        input.value = value;
+        input.focus();
+        input.setSelectionRange(value.length, value.length);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        close();
+    }
+
+    function select(index, scroll = false) {
+        selected = index;
+        const entry = entries[index];
+        const prefix = entry.prefix ?? commandPrefix;
+        const $rows = $list.children();
+        const $row = $rows.removeClass("selected").eq(index).addClass("selected");
+        const [firstUsage, ...moreUsage] = entry.usage || ["/" + entry.aliases[0]];
+        $detail.empty();
+        $("<code>", { text: prefix + firstUsage.slice(1) }).appendTo($detail);
+        if (entry.description) $("<p>", { text: entry.description }).appendTo($detail);
+        if (moreUsage.length) {
+            const $more = $("<div>", { class: "mcCommandPickerMoreUsage" }).appendTo($detail);
+            for (const form of moreUsage) {
+                $("<code>", { text: prefix + form.slice(1) }).appendTo($more);
+            }
+        }
+        $detail[0].scrollTop = 0;
+        if (scroll) $row[0].scrollIntoView({ block: "nearest" });
+    }
+
+    function insertCommand(entry) {
+        const needsSpace = entry.usage?.some(form => form.includes(" "));
+        const prefix = entry.prefix ?? commandPrefix;
+        insert(prefix + entry.aliases[0] + (needsSpace ? " " : ""));
+    }
+
+    function refresh(input, type) {
+        const text = input.value.trimStart();
+        if (!commandPickerEnabled || /\s/.test(text)) return close();
+        const personal = text.startsWith(commandPrefix);
+        const matchesVote = text.startsWith(voteCommand.prefix)
+            && voteCommand.aliases[0].startsWith(text.slice(voteCommand.prefix.length).toLowerCase());
+        if (!personal && !matchesVote) return close();
+        activeInput = input;
+        draft = input.value;
+        entries = personal ? getCommandPickerEntries(text.slice(commandPrefix.length).toLowerCase(), type) : [];
+        if (matchesVote && !entries.includes(voteCommand)) entries.unshift(voteCommand);
+        $list.empty();
+        if (!entries.length) {
+            $("<div>", { class: "mcCommandPickerEmpty", text: "No matching commands" }).appendTo($list);
+            $detail.empty().prop("hidden", true);
+        } else {
+            $detail.prop("hidden", false);
+            entries.forEach((entry, index) => {
+                const [name, shortcut] = entry.aliases;
+                const prefix = entry.prefix ?? commandPrefix;
+                const $row = $("<button>", { type: "button", class: "mcCommandPickerRow" }).appendTo($list);
+                $("<code>", { text: prefix + name }).appendTo($row);
+                if (shortcut) {
+                    $("<small>", { text: prefix + shortcut }).appendTo($row);
+                }
+                $row.on("pointerover", event => {
+                    if (event.originalEvent.pointerType === "mouse" && selected !== index) select(index);
+                });
+                $row.on("click", () => insertCommand(entry));
+            });
+            $list[0].scrollTop = 0;
+            select(0);
+        }
+        position();
+        if (activeInput) $picker.prop("hidden", false);
+    }
+
+    function handleKeydown(event) {
+        if (activeInput !== event.currentTarget || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "Enter") {
+            close();
+            return;
+        }
+        if (event.key === "Escape") {
+            close();
+        } else if (entries.length && event.key === "Tab" && !event.shiftKey) {
+            insertCommand(entries[selected]);
+        } else if (entries.length && !event.shiftKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+            const direction = event.key === "ArrowDown" ? 1 : -1;
+            select((selected + direction + entries.length) % entries.length, true);
+        } else {
+            return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
+
+    // Keep the composer focused while using a row or example with the pointer
+    $picker.on("pointerdown", "button", event => event.preventDefault());
+    for (const [selector, type] of [["#gcInput", "chat"], ["#nexusCoopChatInput", "nexus"]]) {
+        const input = document.querySelector(selector);
+        input.addEventListener("input", event => {
+            if (!event.isComposing) refresh(input, type);
+        });
+        input.addEventListener("compositionend", () => refresh(input, type));
+        input.addEventListener("focus", () => refresh(input, type));
+        input.addEventListener("blur", close);
+        input.addEventListener("keydown", handleKeydown, true);
+        // AMQ's /team and /all shortcuts can clear the field without an input event
+        input.addEventListener("keyup", () => {
+            if (activeInput === input && input.value !== draft) close();
+        });
+    }
+    window.addEventListener("resize", position);
+}
+
+
+// List chat commands and voting without exposing incoming DM triggers
+function getCommandBrowserEntries() {
+    return [
+        ...commandRegistry.filter(entry => !entry.hiddenFromCommandLists),
+        voteCommand,
+    ].sort((left, right) => left.aliases[0].localeCompare(right.aliases[0]));
+}
+
+// Search command names, aliases, and descriptions, with exact names ahead of text matches
+function findDocumentedCommands(entries, query, category) {
+    query = query.trim().toLowerCase();
+    const prefixes = [...new Set([commandPrefix.toLowerCase(), "/"])].sort((left, right) => right.length - left.length);
+    const prefix = prefixes.find(value => query.startsWith(value));
+    if (prefix) query = query.slice(prefix.length).trimStart();
+    const terms = query.split(/\s+/);
+
+    const exact = [];
+    const startsWith = [];
+    const contains = [];
+    for (const entry of entries) {
+        if (category && category !== (entry.category || "Utilities")) continue;
+        if (query && entry.aliases.includes(query)) {
+            exact.push(entry);
+        } else if (query && entry.aliases.some(alias => alias.startsWith(query))) {
+            startsWith.push(entry);
+        } else {
+            const description = [entry.aliases.join(" "), entry.description].join(" ").toLowerCase();
+            if (terms.every(term => description.includes(term))) contains.push(entry);
+        }
+    }
+    return exact.concat(startsWith, contains);
+}
+
+// Build the searchable Commands tab and refresh command syntax when the prefix changes
+function bindCommandBrowser() {
+    const entries = getCommandBrowserEntries();
+    const $search = $("#mcDocumentationSearch");
+    const $category = $("#mcDocumentationCategory");
+    const $list = $("#mcDocumentationResults");
+    const $detail = $("#mcDocumentationDetail");
+    const $command = $("#mcCommandName");
+    const $copy = $("#mcCopyCommand");
+    const icons = {
+        "Anime lists": "list-alt",
+        "Automation": "cogs",
+        "Chat": "comments",
+        "Nexus": "map",
+        "Playback": "volume-up",
+        "Room and quiz": "users",
+        "Room settings": "sliders",
+        "Utilities": "wrench",
+    };
+    let matches = [];
+    let selected = entries.find(entry => !entry.prefix && entry.aliases[0] === "volume");
+    let copyTimer;
+
+    for (const category of [...new Set(entries.map(entry => entry.category || "Utilities"))].sort()) {
+        $("<option>", { value: category, text: category }).appendTo($category);
+    }
+    $category.val("Playback");
+
+    function resetCopy() {
+        clearTimeout(copyTimer);
+        $copy.find("i").attr("class", "fa fa-clone");
+    }
+
+    $copy.on("click", async () => {
+        const command = $command.text();
+        try {
+            await navigator.clipboard.writeText(command);
+            if (command !== $command.text()) return;
+            resetCopy();
+            $copy.find("i").attr("class", "fa fa-check");
+            copyTimer = setTimeout(resetCopy, 1400);
+        } catch {
+            if (command !== $command.text()) return;
+            const selection = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents($command[0]);
+            selection.removeAllRanges();
+            selection.addRange(range);
+        }
+    });
+
+    function select(entry) {
+        selected = entry;
+        resetCopy();
+        $list.children(".selected").removeClass("selected").prop("tabIndex", -1);
+        $detail.empty();
+        $("#mcCommandPanel").toggleClass("hide", !entry);
+        if (!entry) return;
+
+        const list = $list[0];
+        const row = list.children[matches.indexOf(entry)];
+        $(row).addClass("selected").prop("tabIndex", 0);
+        if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
+        else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight) {
+            list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
+        }
+
+        const prefix = entry.prefix ?? commandPrefix;
+        const [name, ...aliases] = entry.aliases;
+        const command = prefix + name;
+        $command.text(command);
+        $("<p>", { text: entry.description }).appendTo($detail);
+        if (aliases.length) {
+            const $aliases = $("<p>", { class: "mcDocumentationAliases", text: "Aliases" }).appendTo($detail);
+            for (const alias of aliases) $("<code>", { text: prefix + alias }).appendTo($aliases);
+        }
+
+        $("<h5>", { text: "Usage" }).appendTo($detail);
+        for (const usage of entry.usage || [command]) {
+            const text = usage.replace(/^\/\S+/, () => command);
+            $("<code>", { class: "mcDocumentationSyntax", text }).appendTo($detail);
+        }
+        if (entry.examples) {
+            $("<h5>", { text: "Examples" }).appendTo($detail);
+            const $examples = $("<div>", { class: "mcDocumentationExamples" }).appendTo($detail);
+            for (const [args, explanation] of entry.examples) {
+                $("<code>", { text: args ? command + " " + args : command }).appendTo($examples);
+                $("<span>", { text: explanation }).appendTo($examples);
+            }
+        }
+        $detail.scrollTop(0);
+    }
+
+    function render() {
+        const category = $category.val();
+        $("#mcCategoryIcon, #mcResultsIcon").attr("class", "fa fa-" + (icons[category] || "list"));
+        $("#mcResultsTitle").text(category || "All commands");
+        matches = findDocumentedCommands(entries, $search.val(), category);
+        $list.empty().scrollTop(0);
+        for (const entry of matches) {
+            const prefix = entry.prefix ?? commandPrefix;
+            const $row = $("<button>", { type: "button", class: "mcDocumentationRow", tabIndex: -1 }).appendTo($list);
+            $("<code>", { text: prefix + entry.aliases[0] }).appendTo($row);
+            $row.on("click", () => select(entry));
+        }
+        if (!matches.length) $("<p>", { text: "No matching commands." }).appendTo($list);
+        select(matches.includes(selected) ? selected : matches[0]);
+    }
+
+    $search.on("input", () => {
+        $category.val("");
+        selected = undefined;
+        render();
+    });
+    $category.on("change", render);
+    $search.add($list).on("keydown", event => {
+        if (!matches.length || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+        event.preventDefault();
+        const offset = event.key === "ArrowDown" ? 1 : -1;
+        const next = (matches.indexOf(selected) + offset + matches.length) % matches.length;
+        select(matches[next]);
+        if (event.currentTarget === $list[0]) $list[0].children[next].focus();
+    });
+    $("#mcSettingsModal").on("shown.bs.modal", render);
+    $("#mcDocumentationContainer").on("refreshCommandBrowser", render);
+    render();
+}
+
 // === Command window and tab controls ===
 
 // Mount the Commands modal and initialize its tabs and gear-menu entry
@@ -5953,12 +6720,14 @@ function createCommandWindow() {
         .on("shown.bs.modal", refreshReorderWindow)
         .on("hide.bs.modal", () => {
             hideHoverHelp($modal);
-            clearStoragePreviews();
+            $("#mcOrderContainer .open .dropdown-toggle").trigger("click");
+            clearStoragePreview();
         });
 
     switchTab("mcDocumentation");
+    bindCommandBrowser();
     buildActiveTab();
-    hotkeyController.renderTable(document.querySelector("#mcHotkeyTable tbody"));
+    buildHotkeyTab();
     buildAlertsTab();
     buildPersistTab();
     bindStorageTab();
@@ -5976,13 +6745,14 @@ function switchTab(tabKey) {
     const $modal = $("#mcSettingsModal");
     const $tabs = $modal.find("#mcTabContainer .tab");
     if (tabKey !== "mcStorage" && $tabs.filter('.selected[data-tab="mcStorage"]').length) {
-        clearStoragePreviews();
+        clearStoragePreview();
     }
 
     const selected = `[data-tab="${tabKey}"]`;
     $tabs.removeClass("selected").filter(selected).addClass("selected");
     $modal.find(".tabSection").hide().filter(selected).show();
 
+    if (tabKey === "mcDocumentation") $("#mcDocumentationContainer").triggerHandler("refreshCommandBrowser");
     if (tabKey === "mcActive") refreshActiveRows("noAfkKick", false);
     if (tabKey === "mcOrder") refreshReorderWindow();
     if (tabKey === "mcStorage") createLocalStorageList();
@@ -6029,115 +6799,161 @@ function commandWindowTemplate() {
                         </button>
                     </div>
                     <div class="modal-body">
-                        <div id="mcDocumentationContainer" class="tabSection" data-tab="mcDocumentation" style="margin-top: 10px;">
-                            <pre>${helpText}</pre>
+                        <div id="mcDocumentationContainer" class="tabSection" data-tab="mcDocumentation">
+                            <div class="mcDocumentationToolbar">
+                                <div>
+                                    <i class="fa fa-search" aria-hidden="true"></i>
+                                    <label for="mcDocumentationSearch" class="sr-only">Search commands</label>
+                                    <input type="search" id="mcDocumentationSearch" class="form-control input-sm" placeholder="Search commands, aliases, or descriptions" autocomplete="off">
+                                </div>
+                                <div>
+                                    <i id="mcCategoryIcon" class="fa" aria-hidden="true"></i>
+                                    <label for="mcDocumentationCategory" class="sr-only">Command category</label>
+                                    <select id="mcDocumentationCategory" class="form-control input-sm">
+                                        <option value="">All categories</option>
+                                    </select>
+                                    <i class="fa fa-caret-down" aria-hidden="true"></i>
+                                </div>
+                            </div>
+                            <div class="mcDocumentationBrowser">
+                                <div class="mcSettingsPanel">
+                                    <h4><i id="mcResultsIcon" class="fa" aria-hidden="true"></i><span id="mcResultsTitle"></span></h4>
+                                    <div id="mcDocumentationResults"></div>
+                                </div>
+                                <div class="mcSettingsPanel" id="mcCommandPanel">
+                                    <h4>
+                                        <i class="fa fa-terminal" aria-hidden="true"></i>
+                                        <span id="mcCommandName"></span>
+                                        <button type="button" id="mcCopyCommand" title="Copy command"><i class="fa fa-clone" aria-hidden="true"></i> Copy</button>
+                                    </h4>
+                                    <div id="mcDocumentationDetail"></div>
+                                </div>
+                            </div>
                         </div>
-                        <div id="mcActiveContainer" class="tabSection" data-tab="mcActive" style="margin: 10px 0;"></div>
+                        <div id="mcActiveContainer" class="tabSection mcSettingsColumns" data-tab="mcActive"></div>
                         <div id="mcHotkeyContainer" class="tabSection" data-tab="mcHotkey">
-                            <table id="mcHotkeyTable">
-                                <thead>
-                                    <tr>
-                                        <th>Action</th>
-                                        <th>Keybind</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                </tbody>
-                            </table>
+                            <div id="mcHotkeyGroups" class="mcSettingsColumns"></div>
+                            <p class="mcSettingsHelp">Select a shortcut and press the new keys. Esc cancels recording. Delete or Backspace clears the shortcut.</p>
                         </div>
                         <div id="mcAlertsContainer" class="tabSection" data-tab="mcAlerts">
-                            <div class="mcAlertsToolbar">
+                            <div class="mcSettingsToolbar">
+                                <span>Alert delivery</span>
                                 <button type="button" id="mcAlertsResetButton" class="btn btn-default btn-sm" title="Restore the default alert settings">Reset to defaults</button>
                             </div>
-                            <table id="mcAlertsTable">
-                                <thead>
-                                    <tr>
-                                        <th>Alert</th>
-                                        <th>Popout</th>
-                                        <th>Chat</th>
-                                        <th>Console</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                </tbody>
-                            </table>
+                            <div class="mcSettingsPanel">
+                                <table id="mcAlertsTable">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col"><span><i class="fa fa-fw fa-bell" aria-hidden="true"></i> Alert</span></th>
+                                            <th scope="col">Popout</th>
+                                            <th scope="col">Chat</th>
+                                            <th scope="col">Console</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody></tbody>
+                                </table>
+                            </div>
                         </div>
                         <div id="mcOrderContainer" class="tabSection" data-tab="mcOrder">
-                            <div class="mcOrderEditors">
-                                <section class="mcOrderPanel">
-                                    <h4 id="mcOrderQuizBarTitle">Quiz bar</h4>
-                                    <div class="mcOrderToolbar">
-                                        <div class="mcOrderToggle">
-                                            <div class="customCheckbox"><input type="checkbox" id="mcOrderQuizBarCheckbox"><label for="mcOrderQuizBarCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div>
-                                            <label for="mcOrderQuizBarCheckbox">Use custom order</label>
-                                        </div>
-                                        <button type="button" id="mcOrderQuizBarRefreshButton" class="btn btn-default btn-sm" title="Find new options and reapply the current order">Refresh</button>
-                                        <button type="button" id="mcOrderQuizBarResetButton" class="btn btn-default btn-sm" title="Clear the saved order and restore the default order">Reset</button>
-                                    </div>
+                            <div class="mcSettingsColumns mcOrderEditors">
+                                <section class="mcSettingsPanel">
+                                    ${orderToolbarTemplate("mcOrderQuizBar", "Quiz bar", "music")}
                                     <ul id="mcOrderQuizBarList" class="mcOrderList"></ul>
-                                </section>
-                                <section class="mcOrderPanel">
-                                    <h4 id="mcOrderGearMenuTitle">Gear menu</h4>
-                                    <div class="mcOrderToolbar">
-                                        <div class="mcOrderToggle">
-                                            <div class="customCheckbox"><input type="checkbox" id="mcOrderGearMenuCheckbox"><label for="mcOrderGearMenuCheckbox"><i class="fa fa-check" aria-hidden="true"></i></label></div>
-                                            <label for="mcOrderGearMenuCheckbox">Use custom order</label>
-                                        </div>
-                                        <button type="button" id="mcOrderGearMenuRefreshButton" class="btn btn-default btn-sm" title="Find new menu entries and reapply the current order">Refresh</button>
-                                        <button type="button" id="mcOrderGearMenuResetButton" class="btn btn-default btn-sm" title="Clear the saved order and restore the default order">Reset</button>
+                                    <div class="mcOrderPreview">
+                                        Quiz bar preview
+                                        <div id="mcOrderQuizBarPreview"></div>
                                     </div>
+                                </section>
+                                <section class="mcSettingsPanel">
+                                    ${orderToolbarTemplate("mcOrderGearMenu", "Gear menu", "cog")}
                                     <ul id="mcOrderGearMenuList" class="mcOrderList"></ul>
                                 </section>
                             </div>
-                            <p class="mcOrderHelp">Drag the items around to the desired order. Buttons added by other scripts are included automatically.</p>
+                            <p class="mcSettingsHelp">Drag a row or focus its handle and use the ↑ and ↓ keys to reorder. New script buttons appear automatically.</p>
                         </div>
-                        <div id="mcPersistContainer" class="tabSection" data-tab="mcPersist" style="margin: 10px 0;">
-                            <div class="mcPersistToolbar">
+                        <div id="mcPersistContainer" class="tabSection" data-tab="mcPersist">
+                            <div class="mcSettingsToolbar">
                                 <p>Choose which settings to remember after reloading AMQ.</p>
                                 <button type="button" id="mcPersistResetButton" class="btn btn-default btn-sm" title="Restore the default persistence preferences">Reset to defaults</button>
                             </div>
                             <div id="mcPersistOptions"></div>
                         </div>
                         <div id="mcStorageContainer" class="tabSection" data-tab="mcStorage">
-                            <div class="mcStorageToolbar">
-                                <div>
-                                    <h4>Local Storage</h4>
-                                    <div id="mcStorageSummary"></div>
-                                </div>
+                            <div class="mcSettingsToolbar">
+                                <span id="mcStorageSummary"></span>
                                 <div class="mcStorageActions">
-                                    <button type="button" id="mcLocalStorageImportButton" class="btn btn-default btn-sm" title="Import local storage from a JSON backup">Import</button>
-                                    <button type="button" id="mcLocalStorageExportButton" class="btn btn-default btn-sm" title="Export local storage to a JSON backup">Export</button>
-                                    <button type="button" id="mcLocalStorageClearButton" class="btn btn-default btn-sm" title="Clear AMQ local storage for all scripts">Clear all</button>
+                                    <button type="button" id="mcLocalStorageImportButton" class="btn btn-default btn-sm" title="Import local storage from a JSON backup"><i class="fa fa-upload" aria-hidden="true"></i> Import</button>
+                                    <button type="button" id="mcLocalStorageExportButton" class="btn btn-primary btn-sm" title="Export local storage to a JSON backup"><i class="fa fa-download" aria-hidden="true"></i> Export</button>
+                                    <button type="button" id="mcLocalStorageClearButton" class="btn btn-danger btn-sm">Clear all</button>
                                 </div>
                             </div>
                             <input id="mcLocalStorageImportFile" type="file" accept=".json" hidden>
-                            <ul id="mcStorageList"></ul>
+                            <div class="mcStorageBrowser">
+                                <section class="mcSettingsPanel">
+                                    <h4><i class="fa fa-fw fa-database" aria-hidden="true"></i> Local storage</h4>
+                                    <div id="mcStorageList"></div>
+                                </section>
+                                <section id="mcStorageValue" class="mcSettingsPanel">
+                                    <h4>
+                                        <i class="fa fa-fw fa-file-code-o" aria-hidden="true"></i>
+                                        <span id="mcStorageKey">Value</span>
+                                        <small id="mcStorageSize"></small>
+                                        <button type="button" id="mcStorageDelete" title="Delete this entry" hidden>
+                                            <i class="fa fa-trash" aria-hidden="true"></i>
+                                            <span class="sr-only">Delete this entry</span>
+                                        </button>
+                                    </h4>
+                                    <div id="mcStorageHint">Select an entry to preview its value.</div>
+                                    <div id="mcStorageConfirm" class="mcSettingsToolbar" hidden>
+                                        <span>Delete this entry?</span>
+                                        <div class="mcStorageActions">
+                                            <button type="button" id="mcStorageCancel" class="btn btn-default btn-sm">Cancel</button>
+                                            <button type="button" id="mcStorageConfirmDelete" class="btn btn-danger btn-sm">Delete</button>
+                                        </div>
+                                    </div>
+                                    <pre id="mcStoragePreview" hidden></pre>
+                                </section>
+                            </div>
                         </div>
-                        <div id="mcInfoContainer" class="tabSection" data-tab="mcInfo" style="text-align: center; margin: 20px 0;">
-                            <h4>Script Info</h4>
-                            <div>Created by: kempanator</div>
-                            <div>Version: ${GM_info.script.version}</div>
-                            <div><a href="https://github.com/kempanator/amq-scripts/blob/main/amqMegaCommands.user.js" target="_blank">Github</a> <a href="https://github.com/kempanator/amq-scripts/raw/main/amqMegaCommands.user.js" target="_blank">Install</a></div>
-                            <div style="margin-top: 10px;"><span style="margin-right: 10px;">Command Prefix:</span><input id="mcCommandPrefixInput" type="text" maxlength="2" style="width: 30px; color: black;"></div>
-                            <div style="margin-top: 10px;"><span style="margin-right: 10px;">MAL Client ID:</span><input id="mcMalClientIdInput" type="text" style="width: 300px; color: black;"></div>
-                            <h4 style="margin-top: 20px;">Other</h4>
-                            <div class="mcInfoOptions">
-                                <label class="mcCheckboxOption" data-content="Use the anime title dropdown while spectating a quiz.">
-                                    <input type="checkbox" id="mcDropdownInSpecCheckbox">
-                                    Dropdown in spectator
-                                </label>
-                                <label class="mcCheckboxOption" data-content="Enable buttons in a player profile that are normally disabled.">
-                                    <input type="checkbox" id="mcProfileButtonsCheckbox">
-                                    All profile buttons
-                                </label>
-                                <label class="mcCheckboxOption" data-content="Open a direct message with yourself when you log in.">
-                                    <input type="checkbox" id="mcSelfDMCheckbox">
-                                    Open self DM
-                                </label>
-                                <label class="mcCheckboxOption" data-content="Show your collected Battle Royale loot in chat after the collection phase.">
-                                    <input type="checkbox" id="mcPrintLootCheckbox">
-                                    Print loot
-                                </label>
+                        <div id="mcInfoContainer" class="tabSection" data-tab="mcInfo">
+                            <div class="mcSettingsPanel mcInfoIdentity">
+                                <i class="fa fa-terminal" aria-hidden="true"></i>
+                                <div>
+                                    <strong>Mega Commands</strong>
+                                    <div>kempanator · v${GM_info.script.version}</div>
+                                </div>
+                                <div class="mcInfoLinks">
+                                    <a href="https://github.com/kempanator/amq-scripts/blob/main/amqMegaCommands.user.js" target="_blank" rel="noopener"><i class="fa fa-github" aria-hidden="true"></i> GitHub</a>
+                                    <a href="https://github.com/kempanator/amq-scripts/raw/main/amqMegaCommands.user.js" target="_blank" rel="noopener"><i class="fa fa-download" aria-hidden="true"></i> Install</a>
+                                </div>
+                            </div>
+                            <div class="mcSettingsColumns mcInfoColumns">
+                                <section class="mcSettingsPanel">
+                                    <h4><i class="fa fa-fw fa-cog" aria-hidden="true"></i> Configuration</h4>
+                                    <div class="mcInfoFields">
+                                        <label>Command prefix <input id="mcCommandPrefixInput" type="text" class="form-control input-sm" maxlength="2"></label>
+                                        <label>MAL Client ID <input id="mcMalClientIdInput" type="text" class="form-control input-sm" placeholder="Client ID" autocomplete="off"></label>
+                                    </div>
+                                </section>
+                                <section class="mcSettingsPanel mcInfoOptions">
+                                    <h4><i class="fa fa-fw fa-sliders" aria-hidden="true"></i> Preferences</h4>
+                                    <label data-content="Show command suggestions and usage when you type the command prefix in Game or Nexus chat.">
+                                        Chat command picker
+                                        <input type="checkbox" id="mcCommandPickerCheckbox">
+                                    </label>
+                                    <label data-content="Use the anime title dropdown while spectating a quiz.">
+                                        Drop Down in Spectator
+                                        <input type="checkbox" id="mcDropdownInSpecCheckbox">
+                                    </label>
+                                    <label data-content="Enable buttons in a player profile that are normally disabled.">
+                                        All profile buttons
+                                        <input type="checkbox" id="mcProfileButtonsCheckbox">
+                                    </label>
+                                    <label data-content="Open a direct message with yourself when you log in.">
+                                        Open self DM
+                                        <input type="checkbox" id="mcSelfDMCheckbox">
+                                    </label>
+                                </section>
                             </div>
                         </div>
                     </div>
@@ -6152,7 +6968,12 @@ function commandWindowTemplate() {
 
 // Bind the Info tab to the command prefix, API client ID, and miscellaneous settings
 function bindInfoTab() {
-    addHoverHelp($("#mcInfoContainer .mcCheckboxOption"), { container: "body" });
+    addHoverHelp($(".mcInfoOptions label"), { container: "body" });
+
+    $("#mcCommandPickerCheckbox").prop("checked", commandPickerEnabled).on("change", ({ currentTarget }) => {
+        commandPickerEnabled = currentTarget.checked;
+        saveSettings();
+    });
 
     $("#mcCommandPrefixInput").val(commandPrefix).on("change", ({ currentTarget: input }) => {
         const prefix = input.value.trim();
@@ -6161,8 +6982,7 @@ function bindInfoTab() {
             sendSystemMessage("Use a command prefix of 1–2 non-whitespace characters.");
             return;
         }
-        commandPrefix = prefix;
-        saveSettings();
+        setCommandPrefix(prefix);
     });
     $("#mcMalClientIdInput").val(malClientId).on("change", ({ currentTarget }) => {
         malClientId = currentTarget.value.trim();
@@ -6182,11 +7002,6 @@ function bindInfoTab() {
         selfDM = currentTarget.checked;
         saveSettings();
         sendSystemMessage(`open self dm on log in: ${selfDM ? "enabled" : "disabled"}`);
-    });
-    $("#mcPrintLootCheckbox").prop("checked", printLoot).on("change", ({ currentTarget }) => {
-        printLoot = currentTarget.checked;
-        saveSettings();
-        sendSystemMessage(`print loot ${printLoot ? "enabled" : "disabled"}`);
     });
 }
 
@@ -6258,32 +7073,57 @@ function bindStorageTab() {
         );
     });
 
-    $("#mcStorageList")
-        .on("click", ".mcStorageToggle", event => {
-            const $button = $(event.currentTarget);
-            const $item = $button.closest("li");
-            const $preview = $item.children("pre");
-            const opening = $preview.prop("hidden");
-            if (opening) {
-                const value = localStorage.getItem($item.attr("data-key")) ?? "";
-                try { $preview.text(JSON.stringify(JSON.parse(value), null, 2)); }
-                catch { $preview.text(value); }
-            }
-            else {
-                $preview.empty();
-            }
-            $preview.prop("hidden", !opening);
-            $button.children("i").toggleClass("fa-caret-right", !opening).toggleClass("fa-caret-down", opening);
-        })
-        .on("click", ".mcStorageDelete", event => {
-            const key = $(event.currentTarget).closest("li").attr("data-key");
-            localStorage.removeItem(key);
+    $("#mcStorageList").on("click", ".mcStorageEntry", ({ currentTarget }) => {
+        const wasSelected = currentTarget.classList.contains("selected");
+        clearStoragePreview();
+        if (wasSelected) return;
+
+        const value = localStorage.getItem(currentTarget.value);
+        if (value === null) {
             createLocalStorageList();
-        });
+            return;
+        }
+
+        let preview = value;
+        try { preview = JSON.stringify(JSON.parse(value), null, 2); }
+        catch { /* Keep non-JSON values as plain text. */ }
+
+        currentTarget.classList.add("selected");
+        $("#mcStorageKey").text(currentTarget.value || "(empty key)");
+        $("#mcStorageSize").text($(currentTarget).find(".mcStorageSize").text());
+        $("#mcStorageHint").prop("hidden", true);
+        $("#mcStoragePreview").text(preview).prop("hidden", false).scrollTop(0);
+        $("#mcStorageDelete").prop("hidden", false);
+    });
+    $("#mcStorageDelete").on("click", () => {
+        $("#mcStorageDelete").prop("hidden", true);
+        $("#mcStorageConfirm").prop("hidden", false);
+        $("#mcStorageCancel").trigger("focus");
+    });
+    $("#mcStorageCancel").on("click", () => {
+        $("#mcStorageConfirm").prop("hidden", true);
+        $("#mcStorageDelete").prop("hidden", false).trigger("focus");
+    });
+    $("#mcStorageConfirmDelete").on("click", () => {
+        const selected = document.querySelector("#mcStorageList .selected");
+        localStorage.removeItem(selected.value);
+        createLocalStorageList();
+    });
+    $("#mcSettingsModal").on("show.bs.modal", () => {
+        if ($("#mcStorageTab").hasClass("selected")) createLocalStorageList();
+    });
 }
 
-// List local storage keys and value sizes, with previews loaded on demand
+// Keep storage sizes compact while retaining exact byte counts in tooltips
+function formatStorageSize(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+// List sorted keys and UTF-8 sizes without keeping a copy of each stored value
 function createLocalStorageList() {
+    clearStoragePreview();
     const $list = $("#mcStorageList").empty();
     const keys = Object.keys(localStorage).sort((a, b) => a.localeCompare(b));
     const encoder = new TextEncoder();
@@ -6291,177 +7131,183 @@ function createLocalStorageList() {
     for (const key of keys) {
         const bytes = encoder.encode(localStorage.getItem(key) ?? "").length;
         totalBytes += bytes;
-
-        const $toggle = $("<button>", { type: "button", class: "mcStorageToggle" }).append(
-            $("<i>", { class: "fa fa-caret-right", "aria-hidden": "true" }),
-            $("<span>", { class: "mcStorageKey", text: key || "(empty key)" })
-        );
-        const $size = $("<span>", { class: "mcStorageSize", text: bytes.toLocaleString() + " bytes" });
-        const $delete = $("<button>", { type: "button", class: "btn btn-default btn-xs mcStorageDelete", title: "Delete " + (key || "empty key") })
-            .append($("<i>", { class: "fa fa-trash", "aria-hidden": "true" }));
-        const $row = $("<div>", { class: "mcStorageRow" }).append($toggle, $size, $delete);
-        $list.append($("<li>", { "data-key": key }).append($row, $("<pre>", { hidden: true })));
+        $("<button>", { type: "button", class: "mcStorageEntry", value: key }).append(
+            $("<span>", { text: key || "(empty key)" }),
+            $("<small>", { class: "mcStorageSize", text: formatStorageSize(bytes), title: bytes.toLocaleString() + " bytes" })
+        ).appendTo($list);
     }
-    $("#mcStorageSummary").text(`${keys.length.toLocaleString()} item${keys.length === 1 ? "" : "s"} - ${totalBytes.toLocaleString()} bytes`);
+    $("#mcStorageValue").prop("hidden", !keys.length);
+    if (!keys.length) $list.text("No stored entries.");
+    $("#mcStorageSummary").text(`${keys.length} ${keys.length === 1 ? "entry" : "entries"} · ${formatStorageSize(totalBytes)}`)
+        .attr("title", totalBytes.toLocaleString() + " bytes");
+    $("#mcLocalStorageClearButton").prop("disabled", !keys.length);
 }
 
-// Release preview text whenever the Storage tab or window closes
-function clearStoragePreviews() {
-    $("#mcStorageList pre:not([hidden])").prop("hidden", true).empty();
-    $("#mcStorageList .mcStorageToggle > .fa-caret-down").removeClass("fa-caret-down").addClass("fa-caret-right");
+// Discard the selected value and any pending deletion when switching keys or leaving Storage
+function clearStoragePreview() {
+    $("#mcStorageList .selected").removeClass("selected");
+    $("#mcStorageKey").text("Value");
+    $("#mcStorageSize, #mcStoragePreview").empty();
+    $("#mcStoragePreview, #mcStorageDelete, #mcStorageConfirm").prop("hidden", true);
+    $("#mcStorageHint").prop("hidden", false);
 }
 
 // Define the complete Active-tab layout and row order separately from command behavior
 function activeTabTemplate() {
     return /*html*/`
-        <div class="mcActiveRow" data-control="autoReady">
-            <button id="mcAutoReadyButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoReadyInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Ready</span>
+        <div class="mcSettingsStack">
+            <section class="mcSettingsPanel">
+                <h4><i class="fa fa-fw fa-users" aria-hidden="true"></i> Lobby</h4>
+                ${activeControlRow("autoReady", "Auto Ready")}
+                ${activeControlRow("autoStart", "Auto Start", /*html*/`
+                    <label class="mcActiveField" for="mcAutoStartDelayInput">
+                        Delay (s)
+                        <input id="mcAutoStartDelayInput" type="text" class="form-control input-sm">
+                    </label>
+                    <label class="mcActiveField" for="mcAutoStartRemainingInput">
+                        Remaining starts
+                        <input id="mcAutoStartRemainingInput" type="text" class="form-control input-sm" placeholder="∞">
+                    </label>
+                `)}
+                ${activeControlRow("autoAcceptInvite", "Auto Accept Invite", /*html*/`
+                    <label class="mcActiveField" for="mcAutoAcceptInviteSelect">
+                        Accept from
+                        <select id="mcAutoAcceptInviteSelect" class="form-control input-sm">
+                            <option>friends</option>
+                            <option>all</option>
+                            <option>list</option>
+                        </select>
+                    </label>
+                    <label class="mcActiveField mcActiveWideField" for="mcAutoAcceptInviteInput" hidden>
+                        Player names
+                        <input id="mcAutoAcceptInviteInput" type="text" class="form-control input-sm" placeholder="Separate names with commas">
+                    </label>
+                `)}
+                ${activeControlRow("autoHost", "Auto Host", activePlayerField("mcAutoHostInput"))}
+            </section>
+            <section class="mcSettingsPanel">
+                <h4><i class="fa fa-fw fa-volume-up" aria-hidden="true"></i> Playback</h4>
+                ${activeControlRow("autoMute", "Auto Mute", /*html*/`
+                    <label class="mcActiveField" for="mcAutoMuteSelect">
+                        Mode
+                        <select id="mcAutoMuteSelect" class="form-control input-sm">
+                            <option>mute</option>
+                            <option>unmute</option>
+                            <option>toggle</option>
+                            <option>random mute</option>
+                            <option>random unmute</option>
+                        </select>
+                    </label>
+                    <label class="mcActiveField" for="mcAutoMuteTimeInput">
+                        Timing (s)
+                        <input id="mcAutoMuteTimeInput" type="text" class="form-control input-sm" placeholder="5">
+                    </label>
+                `)}
+                ${activeControlRow("muteSubmit", "Mute Submit")}
+                ${activeControlRow("muteReplay", "Mute Replay")}
+                ${activeControlRow("continueSample", "Continue Sample")}
+                ${activeControlRow("loopVideo", "Loop Video")}
+            </section>
+            <section class="mcSettingsPanel">
+                <h4><i class="fa fa-fw fa-sliders" aria-hidden="true"></i> Other</h4>
+                ${activeControlRow("autoStatus", "Auto Status", /*html*/`
+                    <label class="mcActiveField" for="mcAutoStatusSelect">
+                        Status on login
+                        <select id="mcAutoStatusSelect" class="form-control input-sm">
+                            <option>do not disturb</option>
+                            <option>away</option>
+                            <option>invisible</option>
+                        </select>
+                    </label>
+                `)}
+                ${activeControlRow("noAfkKick", "No AFK Kick")}
+                ${activeControlRow("animatedAvatars", "Animated Avatars")}
+            </section>
         </div>
+        <section class="mcSettingsPanel">
+            <h4><i class="fa fa-fw fa-music" aria-hidden="true"></i> Quiz</h4>
+            ${activeControlRow("autoKey", "Auto Key")}
+            ${activeControlRow("autoThrow", "Auto Throw", /*html*/`
+                <label class="mcActiveField" for="mcAutoThrowSelect">
+                    Answer type
+                    <select id="mcAutoThrowSelect" class="form-control input-sm">
+                        <option value="text">Text</option>
+                        <option value="multichoice">Multiple choice</option>
+                    </select>
+                </label>
+                <label class="mcActiveField" for="mcAutoThrowTimeInput">
+                    Delay (s)
+                    <input id="mcAutoThrowTimeInput" type="text" class="form-control input-sm" placeholder="5">
+                </label>
+                <label class="mcActiveField mcActiveWideField" for="mcAutoThrowTextInput">
+                    Answer
+                    <input id="mcAutoThrowTextInput" type="text" class="form-control input-sm">
+                </label>
+            `)}
+            ${activeControlRow("autoCopy", "Auto Copy", activePlayerField("mcAutoCopyInput"))}
+            ${activeControlRow("coopPaste", "Co-op Paste")}
+            ${activeControlRow("autoVoteSkip", "Auto Vote Skip", /*html*/`
+                <label class="mcActiveField" for="mcAutoVoteSkipSelect">
+                    Vote when
+                    <select id="mcAutoVoteSkipSelect" class="form-control input-sm">
+                        <option>time</option>
+                        <option>correct</option>
+                        <option>team valid</option>
+                    </select>
+                </label>
+                <label class="mcActiveField" for="mcAutoVoteSkipTimeInput">
+                    Delay (s)
+                    <input id="mcAutoVoteSkipTimeInput" type="text" class="form-control input-sm" placeholder="5">
+                </label>
+            `)}
+            ${activeControlRow("autoVoteLobby", "Auto Vote Lobby")}
+            ${activeControlRow("autoPause", "Auto Pause")}
+            ${activeControlRow("autoDownloadJson", "Auto Download JSON", /*html*/`
+                <fieldset class="mcActiveChoices">
+                    <legend>Download after</legend>
+                    <label><input type="checkbox" name="mcAutoDownloadJsonMode" value="all" checked> All quizzes</label>
+                    <label><input type="checkbox" name="mcAutoDownloadJsonMode" value="solo"> Solo</label>
+                    <label><input type="checkbox" name="mcAutoDownloadJsonMode" value="ranked"> Ranked / Themed</label>
+                    <label><input type="checkbox" name="mcAutoDownloadJsonMode" value="tour"> Tour rooms</label>
+                </fieldset>
+            `)}
+            ${activeControlRow("printLoot", "Print Loot")}
+            ${activeControlRow("dropdown", "Drop Down")}
+        </section>
+    `;
+}
 
-        <div class="mcActiveRow" data-control="autoStart">
-            <button id="mcAutoStartButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoStartInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Start</span>
-            <input id="mcAutoStartDelayInput" type="text" placeholder="time" style="width: 50px;">
-            <input id="mcAutoStartRemainingInput" type="text" placeholder="remaining" style="width: 80px;">
+// Keep command details separate from the switch so opening an editor never toggles the command
+function activeControlRow(name, title, fields = "") {
+    const id = name === "dropdown" ? "mcDropDown" : "mc" + name[0].toUpperCase() + name.slice(1);
+    return /*html*/`
+        <div class="mcActiveRow" data-control="${name}">
+            <div class="mcActiveHeader">
+                <button type="button" class="mcActiveConfigure">
+                    <span class="mcActiveTitle">${title}</span>
+                    <small class="mcActiveSummary" hidden></small>
+                </button>
+                <button id="${id}Button" type="button" class="mcActiveButton"></button>
+            </div>
+            <div class="mcActiveOptions" hidden>
+                <div class="mcActiveHelp"><span></span> <code></code></div>
+                ${fields ? `<form class="mcActiveForm">
+                    <div class="mcActiveFields">${fields}</div>
+                    <button type="submit" class="mcActiveApply btn btn-primary btn-sm">Apply</button>
+                    <div class="mcActiveError" role="alert" hidden></div>
+                </form>` : ""}
+            </div>
         </div>
+    `;
+}
 
-        <div class="mcActiveRow" data-control="autoPause">
-            <button id="mcAutoPauseButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoPauseInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Pause</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="autoAcceptInvite">
-            <button id="mcAutoAcceptInviteButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoAcceptInviteInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Accept Invite</span>
-            <select id="mcAutoAcceptInviteSelect" style="padding: 3px 0;">
-                <option>friends</option>
-                <option>all</option>
-                <option>list</option>
-            </select>
-            <input id="mcAutoAcceptInviteInput" type="text" placeholder="players" style="width: 250px;">
-        </div>
-
-        <div class="mcActiveRow" data-control="autoStatus">
-            <button id="mcAutoStatusButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoStatusInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Status</span>
-            <select id="mcAutoStatusSelect" style="padding: 3px 0;">
-                <option>do not disturb</option>
-                <option>away</option>
-                <option>offline</option>
-            </select>
-        </div>
-
-        <div class="mcActiveRow" data-control="autoKey">
-            <button id="mcAutoKeyButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoKeyInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Key</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="autoThrow">
-            <button id="mcAutoThrowButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoThrowInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Throw</span>
-            <select id="mcAutoThrowSelect" style="padding: 3px 0;">
-                <option>text</option>
-                <option>multichoice</option>
-            </select>
-            <input id="mcAutoThrowTimeInput" type="text" placeholder="time" style="width: 50px;">
-            <input id="mcAutoThrowTextInput" type="text" placeholder="text" style="width: 250px;">
-        </div>
-
-        <div class="mcActiveRow" data-control="autoCopy">
-            <button id="mcAutoCopyButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoCopyInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Copy</span>
-            <input id="mcAutoCopyInput" type="text" placeholder="player" style="width: 150px;">
-        </div>
-
-        <div class="mcActiveRow" data-control="autoHost">
-            <button id="mcAutoHostButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoHostInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Host</span>
-            <input id="mcAutoHostInput" type="text" placeholder="player" style="width: 150px;">
-        </div>
-
-        <div class="mcActiveRow" data-control="autoVoteSkip">
-            <button id="mcAutoVoteSkipButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoVoteSkipInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Vote Skip</span>
-            <select id="mcAutoVoteSkipSelect" style="padding: 3px 0;">
-                <option>time</option>
-                <option>correct</option>
-                <option>team valid</option>
-            </select>
-            <input id="mcAutoVoteSkipTimeInput" type="text" placeholder="time" style="width: 50px;">
-        </div>
-
-        <div class="mcActiveRow" data-control="autoVoteLobby">
-            <button id="mcAutoVoteLobbyButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoVoteLobbyInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Vote Lobby</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="autoMute">
-            <button id="mcAutoMuteButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAutoMuteInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Auto Mute</span>
-            <select id="mcAutoMuteSelect" style="padding: 3px 0;">
-                <option>mute</option>
-                <option>unmute</option>
-                <option>toggle</option>
-                <option>random mute</option>
-                <option>random unmute</option>
-            </select>
-            <input id="mcAutoMuteTimeInput" type="text" placeholder="time" style="width: 50px;">
-        </div>
-
-        <div class="mcActiveRow" data-control="muteSubmit">
-            <button id="mcMuteSubmitButton" type="button" class="mcActiveButton"></button>
-            <i id="mcMuteSubmitInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Mute Submit</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="muteReplay">
-            <button id="mcMuteReplayButton" type="button" class="mcActiveButton"></button>
-            <i id="mcMuteReplayInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Mute Replay</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="continueSample">
-            <button id="mcContinueSampleButton" type="button" class="mcActiveButton"></button>
-            <i id="mcContinueSampleInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Continue Sample</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="loopVideo">
-            <button id="mcLoopVideoButton" type="button" class="mcActiveButton"></button>
-            <i id="mcLoopVideoInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Loop Video</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="noAfkKick">
-            <button id="mcNoAfkKickButton" type="button" class="mcActiveButton"></button>
-            <i id="mcNoAfkKickInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">No AFK Kick</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="animatedAvatars">
-            <button id="mcAnimatedAvatarsButton" type="button" class="mcActiveButton"></button>
-            <i id="mcAnimatedAvatarsInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Animated Avatars</span>
-        </div>
-
-        <div class="mcActiveRow" data-control="dropdown">
-            <button id="mcDropDownButton" type="button" class="mcActiveButton"></button>
-            <i id="mcDropDownInfo" class="fa fa-info-circle mcActiveInfo" aria-hidden="true"></i>
-            <span class="mcActiveTitle">Drop Down</span>
-        </div>
+// Render the player-name field shared by the Auto Copy and Auto Host controls
+function activePlayerField(id) {
+    return /*html*/`
+        <label class="mcActiveField" for="${id}">
+            Player name
+            <input id="${id}" type="text" class="form-control input-sm">
+        </label>
     `;
 }
 
@@ -6484,6 +7330,8 @@ function createActiveRowAdapter(name, $row) {
             return createAutoVoteSkipAdapter($row);
         case "autoMute":
             return createAutoMuteAdapter($row);
+        case "autoDownloadJson":
+            return createAutoDownloadJsonAdapter($row);
         default:
             return {};
     }
@@ -6495,6 +7343,10 @@ function createAutoStartAdapter($row) {
     const $remaining = $row.find("#mcAutoStartRemainingInput");
     return {
         invalid: "Use a nonnegative delay and a positive whole repeat count, or ∞.",
+        summary() {
+            const remaining = autoStart.remaining === null ? "Unlimited" : autoStart.remaining + " left";
+            return autoStart.delay / 1000 + "s · " + remaining;
+        },
         read(enabled) {
             if (enabled) return { delay: 0, remaining: 0 };
             return parseAutoStartOptions($delay.val(), $remaining.val(), 1);
@@ -6510,15 +7362,13 @@ function createAutoStartAdapter($row) {
 function createAutoAcceptInviteAdapter($row) {
     const $mode = $row.find("#mcAutoAcceptInviteSelect");
     const $players = $row.find("#mcAutoAcceptInviteInput");
-    $mode.on("change", () => {
-        if ($mode.val() === "list") {
-            $players.show();
-        }
-        else {
-            $players.hide();
-        }
-    });
+    const $playerField = $players.closest(".mcActiveField");
+    $mode.on("change", () => $playerField.prop("hidden", $mode.val() !== "list"));
     return {
+        summary() {
+            if (Array.isArray(autoAcceptInvite)) return autoAcceptInvite.join(", ");
+            return autoAcceptInvite === "all" ? "Everyone" : "Friends only";
+        },
         read(enabled) {
             if (enabled) return "";
             const option = $mode.val();
@@ -6527,21 +7377,12 @@ function createAutoAcceptInviteAdapter($row) {
             if (list.length) return list;
         },
         render() {
-            if (autoAcceptInvite === "all") {
-                $mode.val("all");
-                $players.hide();
-            }
-            else if (autoAcceptInvite === "friends") {
-                $mode.val("friends");
-                $players.hide();
-            }
-            else if (Array.isArray(autoAcceptInvite)) {
+            if (autoAcceptInvite === "all" || autoAcceptInvite === "friends") $mode.val(autoAcceptInvite);
+            if (Array.isArray(autoAcceptInvite)) {
                 $mode.val("list");
-                $players.show().val(autoAcceptInvite.join(", "));
+                $players.val(autoAcceptInvite.join(", "));
             }
-            else {
-                $players.hide();
-            }
+            $playerField.prop("hidden", $mode.val() !== "list");
         },
     };
 }
@@ -6550,6 +7391,7 @@ function createAutoAcceptInviteAdapter($row) {
 function createAutoStatusAdapter($row) {
     const $status = $row.find("#mcAutoStatusSelect");
     return {
+        summary: () => autoStatus === "offline" ? "invisible" : autoStatus,
         read(enabled) {
             return enabled ? "" : $status.val();
         },
@@ -6561,7 +7403,7 @@ function createAutoStatusAdapter($row) {
                 $status.val("away");
             }
             else {
-                $status.val("offline");
+                $status.val("invisible");
             }
         },
     };
@@ -6582,6 +7424,11 @@ function createAutoThrowAdapter($row) {
     });
     return {
         invalid: "Use one nonnegative time or an ordered pair, plus text or a choice from 1–4 or random.",
+        summary() {
+            const timing = autoThrow.time.map(time => time / 1000).join("–") + "s";
+            const answer = autoThrow.text ?? "Choice " + autoThrow.multichoice;
+            return timing + " · " + answer;
+        },
         read(enabled) {
             if (enabled) return { time: [], text: null, multichoice: null };
             const text = $answer.val();
@@ -6606,16 +7453,15 @@ function createAutoThrowAdapter($row) {
 function createAutoVoteSkipAdapter($row) {
     const $mode = $row.find("#mcAutoVoteSkipSelect");
     const $time = $row.find("#mcAutoVoteSkipTimeInput");
-    $mode.on("change", () => {
-        if ($mode.val() === "time") {
-            $time.show();
-        }
-        else {
-            $time.hide();
-        }
-    });
+    const $timeField = $time.closest(".mcActiveField");
+    $mode.on("change", () => $timeField.prop("hidden", $mode.val() !== "time"));
     return {
         invalid: "Use one nonnegative time or an ordered pair of times.",
+        summary() {
+            if (autoVoteSkip === "valid") return "Team valid answer";
+            if (autoVoteSkip === "correct") return "Correct answer";
+            return autoVoteSkip.map(time => time / 1000).join("–") + "s";
+        },
         read(enabled) {
             if (enabled) return [];
             const option = $mode.val();
@@ -6629,16 +7475,15 @@ function createAutoVoteSkipAdapter($row) {
         render() {
             if (autoVoteSkip === "valid") {
                 $mode.val("team valid");
-                $time.hide();
             }
             else if (autoVoteSkip === "correct") {
                 $mode.val("correct");
-                $time.hide();
             }
             else if (Array.isArray(autoVoteSkip) && autoVoteSkip.length) {
                 $mode.val("time");
-                $time.show().val(autoVoteSkip.map((x) => x / 1000).join("-"));
+                $time.val(autoVoteSkip.map((x) => x / 1000).join("-"));
             }
+            $timeField.prop("hidden", $mode.val() !== "time");
         },
     };
 }
@@ -6648,8 +7493,23 @@ function createAutoMuteAdapter($row) {
     const $mode = $row.find("#mcAutoMuteSelect");
     const $time = $row.find("#mcAutoMuteTimeInput");
     $mode.on("change", () => { configureAutoMuteTimeInput($time, $mode.val()); });
+
+    function configuredMode() {
+        for (const mode of ["mute", "unmute", "toggle"]) {
+            if (!autoMute[mode].length) continue;
+            const separator = mode === "toggle" ? ", " : "-";
+            return { mode, time: autoMute[mode].map(time => time / 1000).join(separator) };
+        }
+        if (autoMute.randomMute !== null) return { mode: "random mute", time: autoMute.randomMute / 1000 };
+        if (autoMute.randomUnmute !== null) return { mode: "random unmute", time: autoMute.randomUnmute / 1000 };
+    }
+
     return {
         invalid: "Use nonnegative ordered times; toggle needs two distinct times, and random mode needs one positive duration.",
+        summary() {
+            const { mode, time } = configuredMode();
+            return mode + " · " + time + "s";
+        },
         read(enabled) {
             if (enabled) return parseAutoMuteOptions("mute", "");
             const mode = autoMuteUIOptions[$mode.val()];
@@ -6657,52 +7517,29 @@ function createAutoMuteAdapter($row) {
             return parseAutoMuteOptions(mode, timeText);
         },
         render() {
-            let mode;
-            let timeText;
-            if (autoMute.mute.length) {
-                mode = "mute";
-                timeText = autoMute.mute.map(time => time / 1000).join("-");
-            }
-            else if (autoMute.unmute.length) {
-                mode = "unmute";
-                timeText = autoMute.unmute.map(time => time / 1000).join("-");
-            }
-            else if (autoMute.toggle.length) {
-                mode = "toggle";
-                timeText = autoMute.toggle.map(time => time / 1000).join(", ");
-            }
-            else if (autoMute.randomMute !== null) {
-                mode = "random mute";
-                timeText = autoMute.randomMute / 1000;
-            }
-            else if (autoMute.randomUnmute !== null) {
-                mode = "random unmute";
-                timeText = autoMute.randomUnmute / 1000;
-            }
-            else {
+            const configured = configuredMode();
+            if (!configured) {
                 $time.val("");
                 return;
             }
+            const { mode, time } = configured;
             $mode.val(mode);
-            $time.val(timeText);
+            $time.val(time);
             configureAutoMuteTimeInput($time, mode);
         },
     };
 }
 
-// Keep toggle-list input styling identical after selection changes and saved-state rendering
+// Match the timing placeholder to the selected mute mode
 function configureAutoMuteTimeInput($time, mode) {
-    if (mode === "toggle") {
-        $time.css("width", "150px").attr("placeholder", "time list");
-        return;
-    }
-    $time.css("width", "50px").attr("placeholder", "time");
+    $time.attr("placeholder", mode === "toggle" ? "2, 4, 8" : "5");
 }
 
 // Share player-name input behavior while reading the current feature value at render time
 function createPlayerInputAdapter($row, selector, getValue) {
     const $player = $row.find(selector);
     return {
+        summary: getValue,
         read(enabled) {
             if (enabled) return "";
             const playerName = $player.val().toLowerCase();
@@ -6710,6 +7547,31 @@ function createPlayerInputAdapter($row, selector, getValue) {
         },
         render() {
             $player.val(getValue());
+        },
+    };
+}
+
+// Keep all-quiz downloads mutually exclusive with the individual quiz filters
+function createAutoDownloadJsonAdapter($row) {
+    const $modes = $row.find('[name="mcAutoDownloadJsonMode"]');
+    const labels = { all: "All quizzes", solo: "Solo", ranked: "Ranked / Themed", tour: "Tour rooms" };
+    $modes.on("change", ({ currentTarget }) => {
+        if (!currentTarget.checked) return;
+        const selector = currentTarget.value === "all" ? ':not([value="all"])' : '[value="all"]';
+        $modes.filter(selector).prop("checked", false);
+    });
+    return {
+        invalid: "Select at least one quiz mode.",
+        summary: () => autoDownloadJson.map(mode => labels[mode]).join(", "),
+        read(enabled) {
+            if (enabled) return [];
+            const modes = $modes.filter(":checked").map((_, input) => input.value).get();
+            if (modes.length) return modes;
+        },
+        render() {
+            if (!autoDownloadJson.length) return;
+            const modes = autoDownloadJson.includes("all") ? ["all"] : autoDownloadJson;
+            $modes.each((_, input) => { input.checked = modes.includes(input.value); });
         },
     };
 }
@@ -6744,28 +7606,53 @@ function hideHoverHelp($container) {
     });
 }
 
-// Rebuild the layout and its cached adapters, cleaning up popovers owned by the previous rows
+// Bind command switches and keep a single inline help or settings panel open at a time
 function buildActiveTab() {
-    for (const view of activeCommandViews.values()) view.$info.popover("destroy");
     activeCommandViews.clear();
     const $container = $("#mcActiveContainer").html(activeTabTemplate());
     const context = { source: "ui", reply: message => sendSystemMessage(message) };
-    for (const row of $container.children(".mcActiveRow")) {
+    for (const row of $container.find(".mcActiveRow")) {
         const $row = $(row);
         const name = $row.attr("data-control");
         const control = commandControls[name];
         const entry = commandRegistry.find(entry => entry.controlName === name);
-        const $button = $row.children(".mcActiveButton");
-        const $info = $row.children(".mcActiveInfo");
-        const title = $row.children(".mcActiveTitle").text();
+        const $button = $row.find(".mcActiveButton");
+        const $configure = $row.find(".mcActiveConfigure");
+        const $summary = $row.find(".mcActiveSummary");
+        const $options = $row.find(".mcActiveOptions");
+        const $form = $row.find(".mcActiveForm");
+        const $apply = $form.find(".mcActiveApply");
+        const $error = $form.find(".mcActiveError");
+        const title = $row.find(".mcActiveTitle").text();
         const adapter = createActiveRowAdapter(name, $row);
-        activeCommandViews.set(name, { $button, $info, ...adapter });
-        addHoverHelp($info, { content: control.description || entry.description, container: "body" });
+        const $command = $options.find(".mcActiveHelp code").text((entry.prefix ?? commandPrefix) + entry.aliases[0]);
+        activeCommandViews.set(name, { $button, $summary, $apply, $error, $command, entry, title, ...adapter });
+        $options.find(".mcActiveHelp span").text(control.description || entry.description);
+
+        function showOptions(open) {
+            if (open) $container.find(".mcActiveOptions").prop("hidden", true);
+            $options.prop("hidden", !open);
+        }
+
+        function applyOptions(value) {
+            if (value === undefined) {
+                showOptions(true);
+                $error.text(adapter.invalid || "Check the input values.").prop("hidden", false);
+                return;
+            }
+            $error.prop("hidden", true);
+            applyCommandControl(name, value, context);
+        }
+
+        $configure.on("click", () => showOptions($options.prop("hidden")));
+        $form.on("input change", () => $error.prop("hidden", true));
+        $form.on("submit", event => {
+            event.preventDefault();
+            applyOptions(adapter.read(false));
+        });
         $button.on("click", () => {
             const enabled = Boolean(control.enabled());
-            const value = adapter.read ? adapter.read(enabled) : !enabled;
-            if (value !== undefined) applyCommandControl(name, value, context);
-            else context.reply(`Invalid ${title.toLowerCase()} options. ${adapter.invalid || "Check the input values."}`);
+            applyOptions(adapter.read ? adapter.read(enabled) : !enabled);
         });
     }
     refreshActiveRows();
@@ -6778,9 +7665,96 @@ function refreshActiveRows(name, renderInputs = true) {
         const view = activeCommandViews.get(key);
         if (!view) continue;
         const control = commandControls[key];
-        renderActiveToggle(view.$button, control.enabled(), control.unavailableReason?.());
-        if (renderInputs) view.render?.();
+        const enabled = Boolean(control.enabled());
+        renderActiveToggle(view.$button, enabled, control.unavailableReason?.(), view.title);
+        if (renderInputs) {
+            view.render?.();
+            view.$error?.prop("hidden", true);
+        }
+        if (view.summary) {
+            const summary = enabled ? view.summary() : "";
+            view.$summary.text(summary).prop("hidden", !summary);
+        }
+        view.$apply?.text(enabled ? "Apply" : "Enable");
     }
+}
+
+// Render the shared editors once and group their original rows without changing shortcut execution order
+function buildHotkeyTab() {
+    const tbody = document.createElement("tbody");
+    hotkeyController.renderTable(tbody);
+    const rows = new Map();
+    for (const row of tbody.rows) {
+        const button = row.querySelector(".hk-input");
+        const action = button.dataset.hotkeyAction;
+        const label = hotkeyActions[action].label;
+        const clear = row.querySelector(".hk-clear");
+        button.title = "Set shortcut for " + label;
+        clear.title = "Clear shortcut for " + label;
+        button.before(clear);
+        rows.set(action, row);
+    }
+
+    function group(title, icon, actions) {
+        const $panel = $("<section>", { class: "mcSettingsPanel" });
+        $("<h4>").append($("<i>", { class: "fa fa-fw fa-" + icon, "aria-hidden": "true" }), title).appendTo($panel);
+        const $body = $("<tbody>").appendTo($("<table>").appendTo($panel));
+        for (const action of actions) $body.append(rows.get(action));
+        return $panel;
+    }
+
+    const $left = $("<div>", { class: "mcSettingsStack" }).append(
+        group("Lobby", "users", ["ready", "joinSpectate", "start"]),
+        group("Other", "sliders", ["mcHelpWindow", "settingsWindow", "songHistoryWindow", "relog"])
+    );
+    const $quiz = group("Quiz", "music", [
+        "focusDropdown", "focusChat", "autoKey", "dropdown", "voteSkip", "pause", "mute", "lobby", "leave", "rejoin"
+    ]);
+    $("#mcHotkeyGroups").empty().append($left, $quiz);
+    updateSharedHotkeys();
+}
+
+// Show which other actions will run when multiple shortcuts share the same keys
+function updateSharedHotkeys() {
+    const groups = new Map();
+    $("#mcHotkeyGroups .mcSharedHotkey").remove();
+    for (const [action, binding] of Object.entries(hotkeyController.bindings)) {
+        if (!binding.key) continue;
+        const key = hotkeyController.formatBinding(binding);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(action);
+    }
+    for (const actions of groups.values()) {
+        if (actions.length < 2) continue;
+        for (const action of actions) {
+            const others = actions.filter(other => other !== action).map(other => hotkeyActions[other].label);
+            const row = hotkeyController.editors.get(action).button.closest("tr");
+            $("<small>", { class: "mcSharedHotkey", text: "Also runs " + others.join(", ") }).appendTo(row.cells[0]);
+        }
+    }
+}
+
+// Keep each ordering switch beside its title and put the less frequent actions in a dropdown
+function orderToolbarTemplate(prefix, title, icon) {
+    return /*html*/`
+        <div class="mcOrderToolbar">
+            <h4><i class="fa fa-fw fa-${icon}" aria-hidden="true"></i> ${title}</h4>
+            <label class="mcOrderToggle" title="Custom order">
+                <input type="checkbox" id="${prefix}Checkbox">
+                <span class="sr-only">Custom order for ${title}</span>
+            </label>
+            <div class="dropdown">
+                <button type="button" class="dropdown-toggle" data-toggle="dropdown" title="${title} actions">
+                    <i class="fa fa-ellipsis-h" aria-hidden="true"></i>
+                    <span class="sr-only">${title} actions</span>
+                </button>
+                <div class="dropdown-menu dropdown-menu-right">
+                    <button type="button" id="${prefix}RefreshButton" title="Find new items and reapply the current order"><i class="fa fa-fw fa-refresh" aria-hidden="true"></i> Refresh</button>
+                    <button type="button" id="${prefix}ResetButton" title="Clear the saved order and restore the default order"><i class="fa fa-fw fa-undo" aria-hidden="true"></i> Reset to default</button>
+                </div>
+            </div>
+        </div>
+    `;
 }
 
 // Build the available alert checkboxes and bind them to the saved delivery settings
@@ -6802,19 +7776,18 @@ function buildAlertsTab() {
     ];
     const markup = rows.map(([action, title, id, available]) => {
         const cells = Object.entries(columns).map(([delivery, suffix]) => {
-            if (!available.includes(delivery)) return "<td></td>";
+            if (!available.includes(delivery)) return `<td class="mcAlertUnavailable">—</td>`;
 
-            const checkboxId = id + suffix + "Checkbox";
             return /*html*/`
                 <td>
-                    <div class="customCheckbox">
-                        <input type="checkbox" id="${checkboxId}" data-action="${action}" data-delivery="${delivery}">
-                        <label for="${checkboxId}"><i class="fa fa-check" aria-hidden="true"></i></label>
-                    </div>
+                    <label>
+                        <input type="checkbox" id="${id}${suffix}Checkbox" data-action="${action}" data-delivery="${delivery}">
+                        <span class="sr-only">${title} · ${suffix}</span>
+                    </label>
                 </td>
             `;
         });
-        return `<tr><td>${title}</td>${cells.join("")}</tr>`;
+        return `<tr><th scope="row">${title}</th>${cells.join("")}</tr>`;
     }).join("");
 
     $("#mcAlertsTable tbody").html(markup).on("change", "input", ({ currentTarget }) => {
@@ -6968,7 +7941,7 @@ function observeReorderEditor(name) {
     editor.observer.observe(document.querySelector(editor.container), { childList: true, subtree: true, characterData: true, attributeFilter: ["data-content", "data-html"] });
 }
 
-// Clear any inline width that older scripts set on the quiz bar.
+// Clear any inline width that older scripts set on the quiz bar
 function setupQuizBarSizing() {
     const container = document.getElementById("qpOptionContainer");
     const clearWidth = () => { if (container.style.width) container.style.removeProperty("width"); };
@@ -7010,12 +7983,26 @@ function applyReorderEditor(name) {
     if (name === "quizBar") positionReorderQualityMenu();
 }
 
-// Keep position labels aligned with the current drag order
+// Update row numbers and show the quiz bar in its effective left-to-right order
 function updateReorderPositions(list) {
     const rows = [...list.children];
     rows.forEach((row, index) => {
         row.querySelector(".mcOrderPosition").textContent = index + 1;
     });
+    const editor = reorderEditors.quizBar;
+    if (list.id !== editor.listId) return;
+
+    const keys = reorder.quizBar ? rows.map(row => row.dataset.orderKey) : editor.defaults.filter(key => editor.items.has(key));
+    const icons = keys.map(key => {
+        const item = editor.items.get(key);
+        const slot = document.createElement("span");
+        slot.title = item.label;
+        const icon = createReorderQuizIcon(item.element);
+        if (icon) slot.append(icon);
+        else slot.textContent = item.label.slice(0, 2);
+        return slot;
+    });
+    document.getElementById("mcOrderQuizBarPreview").replaceChildren(...icons);
 }
 
 // Copy a quiz option's actual icon into the editor without duplicating IDs or interactive behavior
@@ -7047,8 +8034,7 @@ function renderReorderEditor(name) {
         const handle = document.createElement("button");
         handle.type = "button";
         handle.className = "mcOrderHandle";
-        handle.title = "Drag to move";
-        handle.textContent = "≡";
+        handle.title = "Move " + item.label + " by dragging or using the arrow keys";
         const position = document.createElement("span");
         position.className = "mcOrderPosition";
         const label = document.createElement("span");
@@ -7123,7 +8109,6 @@ function finishReorderDrag(commit) {
     reorderDrag = null;
     drag.row.classList.remove("mcOrderDragging");
     drag.row.style.removeProperty("pointer-events");
-    document.getElementById(reorderEditors[drag.name].listId).classList.remove("mcOrderDraggingList");
     if (commit) commitReorderRows(drag.name, drag.row.dataset.orderKey);
     else {
         if (reorderRefreshPending) refreshReorderWindow();
@@ -7145,12 +8130,44 @@ function bindReorderEditorControls(name) {
         saveSettings();
         refreshReorderWindow();
     });
-    document.getElementById(editor.prefix + "RefreshButton").addEventListener("click", refreshReorderWindow);
+    const refresh = document.getElementById(editor.prefix + "RefreshButton");
+    refresh.addEventListener("click", refreshReorderWindow);
+    const menu = refresh.closest(".dropdown");
+    const toggle = menu.querySelector(".dropdown-toggle");
+    menu.addEventListener("keydown", event => {
+        if (event.key === "Escape" && menu.classList.contains("open")) {
+            event.stopPropagation();
+            toggle.click();
+            toggle.focus();
+        }
+        else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!menu.classList.contains("open")) toggle.click();
+            const items = [...menu.querySelectorAll(".dropdown-menu button")];
+            const index = items.indexOf(event.target);
+            const next = event.key === "ArrowDown" ? index + 1 : index <= 0 ? items.length - 1 : index - 1;
+            items[next % items.length].focus();
+        }
+        else if (event.key === " ") event.stopPropagation();
+    });
     bindReorderDragEvents(name, document.getElementById(editor.listId));
 }
 
-// Handle dragging and dropping rows in one reorder editor
+// Move rows with the focused handle or drag them into position
 function bindReorderDragEvents(name, list) {
+    list.addEventListener("keydown", event => {
+        if (reorderDrag || !event.target.matches(".mcOrderHandle")) return;
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault();
+        const row = event.target.closest(".mcOrderItem");
+        const up = event.key === "ArrowUp";
+        const neighbor = up ? row.previousElementSibling : row.nextElementSibling;
+        if (!neighbor) return;
+        if (up) neighbor.before(row);
+        else neighbor.after(row);
+        commitReorderRows(name, row.dataset.orderKey);
+    });
     list.addEventListener("dragstart", event => {
         const row = event.target.closest(".mcOrderItem");
         if (!row) { event.preventDefault(); return; }
@@ -7158,7 +8175,6 @@ function bindReorderDragEvents(name, list) {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("text/plain", row.dataset.orderKey);
         row.classList.add("mcOrderDragging");
-        list.classList.add("mcOrderDraggingList");
         setTimeout(() => { if (reorderDrag?.row === row) row.style.pointerEvents = "none"; }, 0);
     });
     list.addEventListener("dragover", event => {
@@ -7167,13 +8183,14 @@ function bindReorderDragEvents(name, list) {
         event.dataTransfer.dropEffect = "move";
         const row = event.target.closest(".mcOrderItem");
         const dragged = reorderDrag.row;
+        const previous = dragged.previousElementSibling;
         if (row && row !== dragged) {
             const bounds = row.getBoundingClientRect();
             if (event.clientY < bounds.top + bounds.height / 2) row.before(dragged);
             else row.after(dragged);
         }
         else if (!row && event.clientY >= list.getBoundingClientRect().bottom - 12) list.append(dragged);
-        updateReorderPositions(list);
+        if (dragged.previousElementSibling !== previous) updateReorderPositions(list);
     });
     list.addEventListener("drop", event => {
         if (reorderDrag?.name !== name) return;
@@ -7473,7 +8490,7 @@ function changeGameSettings(update) {
     }
     if (socket._disconnected) throw new Error("Can’t change room settings while disconnected from AMQ.");
 
-    // Changing the song count adjusts distribution sliders, so apply it first.
+    // Changing the song count adjusts distribution sliders, so apply it first
     if (countChanges) hostModal.updateSetting("numberOfSongs", changes.numberOfSongs);
     for (const [key, value] of formChanges) {
         if (key !== "numberOfSongs") hostModal.updateSetting(key, value);
@@ -8609,7 +9626,6 @@ function applyStartupPreferences() {
         }
     }
 
-    animeListLower = autoCompleteController.list.map(name => name.toLowerCase());
     if (!dropdown) commandControls.dropdown.set(false);
 }
 
@@ -8641,7 +9657,6 @@ function bindGameListeners() {
     bindRoomListeners();
     bindQuizListeners();
     bindSocialListeners();
-    bindAutocompleteListeners();
     bindNotificationListeners();
 }
 
@@ -8654,7 +9669,7 @@ function bindRoomLifecycleListeners() {
         });
     }
     for (const event of ["Join Game", "Spectate Game"]) {
-        bindGameListener(event, data => {
+        bindGameListener(event, (data) => {
             if (data.error) return;
             resetRoomAutomation();
             cancelRejoin();
@@ -8725,11 +9740,11 @@ function bindChatListeners() {
 function bindRoomListeners() {
     bindGameListener("New Rooms", handleNewRooms);
 
-    bindGameListener("Join Game", data => {
+    bindGameListener("Join Game", (data) => {
         handleRoomEntry(data, "Join");
     }, { afterClient: true });
 
-    bindGameListener("Spectate Game", data => {
+    bindGameListener("Spectate Game", (data) => {
         handleRoomEntry(data, "Spectate");
     }, { afterClient: true });
 
@@ -8742,7 +9757,7 @@ function bindRoomListeners() {
 
     bindGameListener("Player Left", checkAutoPause, { afterClient: true });
 
-    bindGameListener("Player Ready Change", (data) => {
+    bindGameListener("Player Ready Change", () => {
         checkAutoStart();
     });
 
@@ -8759,7 +9774,7 @@ function bindRoomListeners() {
         }
     });
 
-    bindGameListener("Spectator Change To Player", data => {
+    bindGameListener("Spectator Change To Player", (data) => {
         if (data.name === selfName) {
             checkAutoReady();
             checkAutoStart();
@@ -8785,7 +9800,7 @@ function handleNewRooms(data) {
     for (const room of data.standard) {
         const players = [...room.allPlayers.players, ...room.allPlayers.spectators].map((player) => player.name);
         if (playerDetection.invisible) {
-            const list = players.filter(p => socialTab.offlineFriends.hasOwnProperty(p));
+            const list = players.filter(p => Object.hasOwn(socialTab.offlineFriends, p));
             if (list.length) {
                 popoutMessage(`${list.join(", ")} (invisible)`, `Room ${room.id}: ${room.settings.roomName}`);
             }
@@ -8820,7 +9835,7 @@ function handlePostAnswerResults(data) {
 
 // Keep song automation and quiz transitions in the same lifecycle order
 function bindQuizListeners() {
-    bindGameListener("Game Starting", (data) => {
+    bindGameListener("Game Starting", () => {
         for (const name of [
             "autoVoteSkip",
             "autoKey",
@@ -8851,7 +9866,7 @@ function bindQuizListeners() {
         }
     });
 
-    bindGameListener("battle royal phase over", (data) => {
+    bindGameListener("battle royal phase over", () => {
         if (printLoot && !battleRoyal.isSpectator) {
             const cc = battleRoyal.collectionController;
             const lootNames = cc.entries.map((entry) => entry.$entry.text().slice(2));
@@ -8860,7 +9875,7 @@ function bindQuizListeners() {
     });
     bindGameListener("battle royal phase over", applyQuizPlayerVisibility, { afterClient: true });
 
-    bindGameListener("quiz next video info", data => {
+    bindGameListener("quiz next video info", (data) => {
         prepareNextSongAudio(data);
     });
 
@@ -8872,16 +9887,17 @@ function bindQuizListeners() {
             quiz.answerInput.setNewAnswer(data.answer);
             quiz.answerInput.typingInput.$input.val(currentText);
         }
-        if (autoVoteSkip === "valid" && !quiz.skipController._toggled && data.answer.length > 1 && animeListLower.includes(data.answer.toLowerCase())) {
+        if (autoVoteSkip === "valid" && !quiz.skipController._toggled && data.answer.length > 1
+            && getAnimeAutocompleteIndex().lowerNameSet.has(data.answer.toLowerCase())) {
             quiz.skipClicked();
         }
     });
 
-    bindGameListener("guess phase over", (data) => {
+    bindGameListener("guess phase over", () => {
         finishGuessAutomation();
         if (dropdownInSpec && quiz.isSpectator) {
             scheduleSongTask("dropdown", () => {
-                if (!animeListLower.length) {
+                if (!autoCompleteController.list.length) {
                     autoCompleteController.updateList();
                 }
                 quiz.answerInput.typingInput.$input.removeAttr("disabled");
@@ -8910,7 +9926,7 @@ function bindQuizListeners() {
         }
     });
 
-    bindGameListener("return lobby vote start", (data) => {
+    bindGameListener("return lobby vote start", () => {
         if (autoVoteLobby) {
             setTimeout(() => {
                 quiz.returnVoteController.buttonSelected(quiz.returnVoteController.$VOTE_YES_BUTTON);
@@ -8958,7 +9974,7 @@ function handleNextSong(data) {
     startSongAutomation(data);
     if (dropdownInSpec && quiz.isSpectator) {
         scheduleSongTask("dropdown", () => {
-            if (!animeListLower.length) {
+            if (!autoCompleteController.list.length) {
                 autoCompleteController.updateList();
             }
             quiz.answerInput.typingInput.$input.removeAttr("disabled").val("");
@@ -9052,22 +10068,20 @@ function bindSocialListeners() {
     });
 }
 
-// Keep the lowercase autocomplete cache up to date
-function bindAutocompleteListeners() {
-    bindGameListener("get all song names", (data) => {
-        animeListLower = data.names.map(x => x.toLowerCase());
-    });
+// Rebuild the shared lookup when AMQ replaces its autocomplete list
+function getAnimeAutocompleteIndex() {
+    const source = autoCompleteController.list;
+    const cached = autoCompleteController.userscriptAnimeIndex;
+    if (cached?.source === source) return cached;
 
-    bindGameListener("update all song names", (data) => {
-        if (data.deleted.length) {
-            const deletedLower = data.deleted.map(x => x.toLowerCase());
-            animeListLower = animeListLower.filter(name => !deletedLower.includes(name));
-        }
-        if (data.new.length) {
-            const newLower = data.new.map(x => x.toLowerCase());
-            animeListLower.push(...newLower);
-        }
-    });
+    const lowerNames = source.map(name => name.toLowerCase());
+    const index = {
+        source,
+        lowerNames,
+        lowerNameSet: new Set(lowerNames)
+    };
+    autoCompleteController.userscriptAnimeIndex = index;
+    return index;
 }
 
 // Deliver configured server notices and donation alerts
@@ -9332,15 +10346,22 @@ class HotkeyController {
         this.editors.clear();
     }
 
-    setBindings(value) {
+    // Prepare bindings for a backup restore without changing live settings
+    normalizeImportedBindings(value) {
         const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-        this.stopRecording();
-
-        for (const [action] of this.entries) {
-            this.bindings[action] = Object.hasOwn(imported, action)
+        const bindings = {};
+        for (const [action, fallback] of Object.entries(this.defaults)) {
+            bindings[action] = Object.hasOwn(imported, action)
                 ? HotkeyController.normalizeBinding(imported[action])
-                : { ...this.defaults[action] };
+                : { ...fallback };
         }
+        return bindings;
+    }
+
+    setBindings(value) {
+        const bindings = this.normalizeImportedBindings(value);
+        this.stopRecording();
+        Object.assign(this.bindings, bindings);
         this.refreshEditors();
     }
 
@@ -9512,109 +10533,505 @@ function applyStyles() {
         #mcInfoTab {
             min-width: 45px;
         }
-        #mcActiveContainer {
+        .mcCommandPicker[hidden],
+        .mcCommandPickerDetail[hidden] {
+            display: none;
+        }
+        .mcCommandPicker {
+            position: fixed;
+            z-index: 1045;
+            box-sizing: border-box;
             display: flex;
             flex-direction: column;
-            gap: 6px;
-        }
-        .mcActiveRow {
-            display: flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
-        .mcActiveTitle {
-            flex-shrink: 0;
-        }
-        #mcActiveContainer .mcActiveButton {
-            flex: 0 0 36px;
-            width: 36px;
-            height: 26px;
-            padding: 0;
-            border: none;
-            border-radius: 2px;
-            background-color: #d9534f;
-            box-shadow: none;
-            font: inherit;
-            font-weight: bold;
-            color: #ffffff;
+            overflow: hidden;
+            background: var(--primaryColor, #282828);
+            color: var(--textColor, #e6e6e6);
+            border: 1px solid var(--secondaryColor, #555);
+            border-radius: 5px;
+            box-shadow: 0 4px 12px var(--boxShadowColor, #0008);
+            font-size: 13px;
             line-height: 1.4;
-            cursor: pointer;
+            text-align: left;
         }
-        #mcActiveContainer .mcActiveButton:hover {
-            opacity: 0.8;
+        .mcCommandPickerBody {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+            grid-template-rows: minmax(0, 1fr);
+            min-height: 0;
+            overflow: hidden;
         }
-        #mcActiveContainer .mcActiveButtonEnabled {
-            background-color: #5cb85c;
+        /* Keep the rows in place as the usage preview changes. */
+        .mcCommandPickerBody:has(.mcCommandPickerDetail:not([hidden])) {
+            height: 210px;
         }
-        #mcActiveContainer .mcActiveButtonUnavailable {
-            background-color: #6d6d6d;
+        .mcCommandPickerList,
+        .mcCommandPickerDetail {
+            min-height: 0;
+            overflow-y: auto;
+            overflow-wrap: anywhere;
         }
-        .mcActiveInfo {
+        .mcCommandPickerList {
+            padding: 4px;
+        }
+        .mcCommandPickerList:has(+ .mcCommandPickerDetail[hidden]) {
+            grid-column: 1 / -1;
+        }
+        .mcCommandPickerRow {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 2px 7px;
+            width: 100%;
+            padding: 5px 7px;
+            color: inherit;
+            background: transparent;
+            border: 0;
+            border-radius: 3px;
+            text-align: left;
+        }
+        .mcCommandPickerRow.selected,
+        .mcCommandPickerRow:hover {
+            background: color-mix(in srgb, var(--accentColor, #80c7ff) 25%, var(--primaryColor, #282828));
+        }
+        .mcCommandPicker code {
+            padding: 0;
+            color: inherit;
+            background: transparent;
+            font-size: 12px;
+        }
+        .mcCommandPickerRow small,
+        .mcCommandPickerKeys,
+        .mcCommandPickerEmpty {
+            color: color-mix(in srgb, currentColor 82%, transparent);
+        }
+        .mcCommandPickerDetail {
+            padding: 7px 9px;
+            border-left: 1px solid var(--secondaryColor, #555);
+        }
+        .mcCommandPickerDetail code {
+            display: block;
+        }
+        .mcCommandPickerMoreUsage {
+            margin-top: 6px;
+        }
+        .mcCommandPickerDetail p {
+            margin: 5px 0 0;
+        }
+        .mcCommandPickerKeys {
             flex-shrink: 0;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 2px 12px;
+            padding: 4px 8px;
+            border-top: 1px solid var(--secondaryColor, #555);
+            font-size: 11px;
         }
-        .mcActiveRow select, .mcActiveRow input {
-            color: black;
+        .mcCommandPickerEmpty {
+            padding: 5px 7px;
         }
-        .mcDocumentationRow {
-            padding-bottom: 5px;
-            line-height: normal;
+        @media (max-width: 420px) {
+            .mcCommandPickerBody {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            .mcCommandPickerBody:has(.mcCommandPickerDetail:not([hidden])) {
+                height: 250px;
+                grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+            }
+            .mcCommandPickerDetail {
+                border-left: 0;
+                border-top: 1px solid var(--secondaryColor, #555);
+            }
         }
-        .mcDocumentationHeading {
-            font-size: 22px;
-            font-weight: bold;
-            text-align: center;
+        .mcActiveHeader {
+            display: flex;
+            min-height: 34px;
+            border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
         }
-        .mcDocumentationCommand {
-            font-size: 18px;
-            cursor: pointer;
-            user-select: none;
+        .mcActiveHeader:hover, .mcDocumentationRow:hover, #mcHotkeyGroups tr:hover {
+            background: color-mix(in srgb, currentColor 4%, transparent);
         }
-        .mcDocumentationAlias {
-            margin: 0 10px;
+        .mcActiveHeader:has(+ .mcActiveOptions:not([hidden])) {
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            box-shadow: inset 3px 0 var(--accentColorContrast, #80c7ff);
         }
-        .mcDocumentationParameters {
-            margin: 0 10px;
-        }
-        .mcDocumentationDescription {
-            opacity: .8;
-            margin-left: 20px;
-        }
-        #mcHotkeyTable th {
-            font-weight: bold;
-            padding: 0 20px 5px 0;
-        }
-        #mcHotkeyTable td {
-            padding: 2px 20px 2px 0;
-        }
-        #mcHotkeyContainer {
-            margin: 10px 0;
-        }
-        #mcHotkeyTable button.hk-clear {
-            margin-left: 6px;
+        .mcActiveHeader button {
             padding: 0;
             border: 0;
             background: transparent;
-            box-shadow: none;
-            cursor: pointer;
+            color: inherit;
         }
-        #mcHotkeyTable button.hk-clear:hover {
-            opacity: 0.7;
+        .mcActiveHeader button:focus-visible {
+            outline: 2px solid var(--accentColorContrast, #80c7ff);
+            outline-offset: -2px;
         }
-        #mcHotkeyTable button.hk-input {
-            width: 200px;
-            color: black;
-            cursor: pointer;
-            user-select: none;
+        .mcActiveHeader .mcActiveConfigure {
+            display: flex;
+            flex: 1;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            padding: 5px 0 5px 11px;
+            text-align: left;
         }
-        #mcHotkeyTable button.hk-input.unset {
-            color: gray;
+        .mcActiveTitle {
+            overflow-wrap: anywhere;
         }
-        .mcInfoOptions {
+        .mcActiveConfigure:hover .mcActiveTitle {
+            text-decoration: underline;
+        }
+        .mcActiveSummary {
+            margin-left: auto;
+            max-width: 45%;
+            overflow: hidden;
+            color: var(--accentColorContrast, #80c7ff);
+            font-size: 12px;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .mcActiveButton {
+            position: relative;
+            flex: 0 0 55px;
+            font-size: 0;
+        }
+        .mcActiveButton:not(.mcActiveButtonUnavailable)::before,
+        .mcActiveButton:not(.mcActiveButtonUnavailable)::after {
+            content: "";
+            position: absolute;
+            top: 50%;
+            transform: translateY(-50%);
+            border-radius: 12px;
+        }
+        .mcActiveButton::before {
+            left: 10px;
+            width: 35px;
+            height: 19px;
+            background: #686b6f;
+            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+        }
+        .mcActiveButton::after {
+            left: 13px;
+            width: 13px;
+            height: 13px;
+            background: white;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+        }
+        .mcActiveButtonEnabled::before {
+            background: var(--accentColor, #337ab7);
+        }
+        .mcActiveButtonEnabled::after {
+            left: 29px;
+        }
+        .mcActiveButton:hover::before {
+            outline: 2px solid var(--accentColorContrast, #80c7ff);
+        }
+        .mcActiveButtonUnavailable {
+            font-size: 14px;
+            opacity: 0.6;
+        }
+        .mcActiveOptions {
+            display: grid;
+            gap: 9px;
+            padding: 10px 11px;
+            background: color-mix(in srgb, currentColor 4%, transparent);
+        }
+        .mcActiveHelp {
+            font-size: 13px;
+            overflow-wrap: anywhere;
+        }
+        .mcActiveHelp code {
+            padding: 0;
+            color: var(--accentColorContrast, #80c7ff);
+            background: transparent;
+        }
+        .mcActiveForm {
             display: flex;
             flex-wrap: wrap;
-            justify-content: center;
-            gap: 8px 12px;
+            align-items: flex-end;
+            gap: 8px;
+        }
+        .mcActiveFields {
+            display: flex;
+            flex: 1 1 160px;
+            flex-wrap: wrap;
+            align-items: flex-end;
+            gap: 6px;
+            min-width: 0;
+        }
+        .mcActiveField {
+            display: grid;
+            flex: 1 1 90px;
+            gap: 3px;
+            min-width: 0;
+            margin: 0;
+            font-size: 12px;
+            font-weight: normal;
+        }
+        .mcActiveWideField {
+            flex-basis: 100%;
+        }
+        .mcActiveField .form-control {
+            min-width: 0;
+            color: var(--textColor, #e6e6e6);
+            background: var(--primaryColor, #242424);
+            border-color: var(--secondaryColor, #555);
+        }
+        .mcActiveChoices {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px 8px;
+            min-width: 0;
+            margin: 0;
+        }
+        .mcActiveChoices legend {
+            margin: 0 0 3px;
+            border: 0;
+            color: inherit;
+            font-size: 12px;
+        }
+        .mcActiveChoices label {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            margin: 0;
+            font-size: 12px;
+            font-weight: normal;
+        }
+        .mcActiveChoices input {
+            margin: 0;
+        }
+        .mcActiveError {
+            flex-basis: 100%;
+            font-size: 12px;
+        }
+        #mcActiveContainer [hidden] {
+            display: none;
+        }
+        @media (max-width: 590px) {
+            #mcTabContainer {
+                display: flex;
+                flex-wrap: wrap;
+                min-width: 0;
+                height: auto;
+            }
+            #mcTabContainer > .tab {
+                height: 27px;
+            }
+            #mcInfoTab {
+                margin-left: auto;
+            }
+        }
+        .mcDocumentationToolbar,
+        .mcDocumentationBrowser {
+            display: grid;
+            gap: 12px;
+        }
+        .mcDocumentationToolbar {
+            grid-template-columns: minmax(0, 1fr) 188px;
+        }
+        .mcDocumentationToolbar > div,
+        #mcDocumentationResults {
+            position: relative;
+        }
+        .mcDocumentationToolbar i {
+            position: absolute;
+            top: 50%;
+            transform: translateY(-50%);
+            left: 12px;
+            opacity: 0.8;
+            pointer-events: none;
+        }
+        .mcDocumentationToolbar .fa-caret-down {
+            left: auto;
+            right: 12px;
+        }
+        .mcDocumentationToolbar .form-control {
+            height: 32px;
+            padding-left: 34px;
+            color: inherit;
+            background: var(--primaryColor, #242424);
+            border-color: var(--secondaryColor, #555);
+        }
+        .mcDocumentationToolbar .form-control::placeholder {
+            color: color-mix(in srgb, currentColor 78%, transparent);
+        }
+        #mcDocumentationCategory {
+            appearance: none;
+            padding: 0 28px 0 34px;
+            cursor: pointer;
+        }
+        .mcDocumentationBrowser {
+            grid-template-columns: 220px minmax(0, 1fr);
+            align-items: start;
+            overflow-wrap: anywhere;
+        }
+        .mcDocumentationBrowser .mcSettingsPanel {
+            display: flex;
+            flex-direction: column;
+            max-height: clamp(240px, 100dvh - 250px, 500px);
+        }
+        .mcDocumentationBrowser h4 {
+            flex: none;
+        }
+        #mcDocumentationResults,
+        #mcDocumentationDetail {
+            overflow-y: auto;
+            scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent;
+            scrollbar-width: thin;
+        }
+        .mcDocumentationRow {
+            display: block;
+            width: 100%;
+            padding: 7px 11px;
+            border: 0;
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
+            background: transparent;
+            color: inherit;
+            text-align: left;
+        }
+        .mcDocumentationRow.selected {
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            box-shadow: inset 3px 0 var(--accentColorContrast, #80c7ff);
+        }
+        .mcDocumentationRow:focus {
+            outline: none;
+        }
+        .mcDocumentationBrowser code {
+            padding: 0;
+            background: transparent;
+            color: inherit;
+            white-space: pre-wrap;
+            font-size: 13px;
+        }
+        #mcCopyCommand {
+            flex: none;
+            margin-left: auto;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font-size: 12px;
+        }
+        #mcCopyCommand i {
+            margin-right: 4px;
+        }
+        #mcCopyCommand:is(:hover, :focus-visible),
+        #mcDocumentationDetail code {
+            color: var(--accentColorContrast, #80c7ff);
+        }
+        #mcDocumentationDetail,
+        #mcDocumentationResults p {
+            padding: 12px;
+        }
+        .mcDocumentationAliases {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 10px;
+        }
+        #mcDocumentationDetail p {
+            margin: 0 0 6px;
+        }
+        #mcDocumentationDetail h5 {
+            margin: 16px 0 9px;
+            font-size: 14px;
+            font-weight: 600;
+        }
+        #mcDocumentationDetail .mcDocumentationSyntax {
+            display: block;
+            padding: 8px 10px;
+            margin-top: 5px;
+            background: rgba(0, 0, 0, 0.24);
+            border-radius: 4px;
+        }
+        .mcDocumentationExamples {
+            display: grid;
+            grid-template-columns: fit-content(56%) 1fr;
+            font-size: 13px;
+        }
+        .mcDocumentationExamples > :is(code, span) {
+            border-radius: 0;
+            padding: 7px 0;
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .mcDocumentationExamples > span {
+            padding-left: 16px;
+        }
+        @media (max-width: 620px) {
+            .mcDocumentationToolbar,
+            .mcDocumentationBrowser {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            #mcDocumentationResults {
+                max-height: 170px;
+            }
+            #mcCommandPanel {
+                max-height: none;
+            }
+        }
+        #mcHotkeyGroups table, #mcHotkeyGroups tbody {
+            display: block;
+        }
+        #mcHotkeyGroups tr {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            min-height: 38px;
+            border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+        }
+        #mcHotkeyGroups td {
+            padding: 5px 10px;
+            overflow-wrap: anywhere;
+        }
+        #mcHotkeyGroups td:last-child {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            flex-shrink: 0;
+            max-width: calc(100% - 90px);
+            padding-left: 0;
+        }
+        #mcHotkeyGroups .hk-input {
+            min-width: 56px;
+            min-height: 26px;
+            padding: 3px 8px;
+            border: 1px solid var(--secondaryColor, #666);
+            border-radius: 4px;
+            color: inherit;
+            background: rgba(0, 0, 0, 0.22);
+            font-size: 12px;
+            white-space: normal;
+        }
+        #mcHotkeyGroups .hk-input.unset {
+            border-style: dashed;
+            background: transparent;
+            font-size: 0;
+        }
+        #mcHotkeyGroups .hk-input.unset::before {
+            content: "Bind";
+            font-size: 12px;
+        }
+        #mcHotkeyGroups .hk-input:hover, #mcHotkeyGroups .hk-input.recording {
+            color: var(--accentColorContrast, #80c7ff);
+            border-color: currentColor;
+        }
+        #mcHotkeyGroups .hk-clear {
+            flex: 0 0 24px;
+            height: 26px;
+        }
+        #mcHotkeyGroups .hk-clear, #mcStorageDelete {
+            padding: 0;
+            border: 0;
+            color: inherit;
+            background: transparent;
+        }
+        #mcHotkeyGroups .hk-clear:is(:hover, :focus-visible),
+        #mcStorageDelete:is(:hover, :focus-visible) {
+            color: #ff6262;
+        }
+        .mcSharedHotkey {
+            display: block;
+            color: #ffd18a;
+            font-size: 12px;
         }
         .mcCheckboxOption {
             display: inline-flex;
@@ -9633,43 +11050,70 @@ function applyStyles() {
             margin: 0;
             cursor: inherit;
         }
-        .mcPersistToolbar {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            margin-bottom: 10px;
-        }
-        .mcPersistToolbar > p {
-            margin: 0;
-        }
         #mcPersistOptions {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
             gap: 2px 12px;
         }
-        #mcAlertsContainer {
-            display: flex;
-            flex-flow: row-reverse wrap;
-            align-items: flex-start;
-            gap: 8px 12px;
-            margin: 10px 0;
-        }
         #mcAlertsTable {
-            margin-right: auto;
+            width: 100%;
+            table-layout: fixed;
         }
         #mcAlertsTable th {
-            font-weight: bold;
-            padding: 0px 20px 5px 0;
+            padding: 8px 11px;
+            vertical-align: middle;
+            line-height: 20px;
         }
-        #mcAlertsTable td {
-            padding: 5px 20px 5px 0;
+        #mcAlertsTable thead th > span {
+            display: flex;
+            align-items: center;
+            gap: 4px;
         }
-        #mcAlertsTable td:not(:first-child) {
+        #mcAlertsTable thead {
+            background: rgba(0, 0, 0, 0.18);
+        }
+        #mcAlertsTable thead th:not(:first-child) {
+            width: 16%;
+            padding-inline: 0;
             text-align: center;
         }
-        #mcAlertsTable .customCheckbox {
+        #mcAlertsTable tbody th {
+            padding-block: 5px;
+            font-weight: normal;
+        }
+        #mcAlertsTable tbody tr {
+            border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+        }
+        #mcAlertsTable td {
+            padding: 0;
             vertical-align: middle;
+            text-align: center;
+        }
+        #mcAlertsTable label {
+            display: grid;
+            place-items: center;
+            min-height: 32px;
+            margin: 0;
+            cursor: pointer;
+        }
+        #mcAlertsTable input {
+            width: 17px;
+            height: 17px;
+            margin: 0;
+            accent-color: var(--accentColor, #337ab7);
+            color-scheme: dark;
+            cursor: pointer;
+        }
+        .mcAlertUnavailable {
+            opacity: 0.55;
+        }
+        @media (max-width: 500px) {
+            #mcAlertsTable thead th {
+                font-size: 12px;
+            }
+            #mcAlertsTable thead th:not(:first-child) {
+                width: 20%;
+            }
         }
         .mcAlertSummaryTable {
             border-collapse: collapse;
@@ -9707,80 +11151,118 @@ function applyStyles() {
                 --mcDialogMargin: 30px;
             }
         }
-        #mcOrderContainer {
+        #mcSettingsModal .tabSection {
             margin: 10px 0;
+            color: var(--textColor, #e6e6e6);
         }
-        .mcOrderEditors {
+        #mcSettingsModal .tabSection, .mcSettingsStack, .mcSettingsColumns {
             display: grid;
+            grid-auto-columns: minmax(0, 1fr);
+            gap: 12px;
+        }
+        .mcSettingsColumns {
+            align-items: start;
             grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 16px;
         }
-        .mcOrderPanel {
-            min-width: 0;
-        }
-        .mcOrderPanel h4 {
-            margin: 4px 0 8px;
-        }
-        .mcOrderHelp {
-            opacity: 0.75;
-            font-size: 12px;
-            margin: 10px 0;
-        }
-        .mcOrderToolbar, .mcOrderToggle {
-            display: flex;
-            align-items: center;
-            gap: 6px;
+        .mcOrderEditors > .mcSettingsPanel {
+            overflow: visible;
         }
         .mcOrderToolbar {
-            flex-wrap: wrap;
-            margin-bottom: 10px;
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            padding: 7px 10px;
+            border-radius: 4px 4px 0 0;
+            background: rgba(0, 0, 0, 0.18);
+        }
+        .mcOrderToolbar h4 {
+            margin: 0;
+            font-size: 14px;
+            font-weight: 600;
         }
         .mcOrderToggle {
-            margin-right: auto;
-        }
-        .mcOrderToggle > label {
-            margin: 0;
-            font-size: 12px;
-            font-weight: normal;
             cursor: pointer;
+            min-height: 30px;
         }
-        .mcOrderToggle .customCheckbox {
-            flex-shrink: 0;
+        .mcOrderToolbar .dropdown {
+            margin-left: auto;
+        }
+        .mcOrderToolbar .dropdown-toggle {
+            width: 32px;
+            height: 30px;
+            padding: 0;
+            background: var(--primaryColor, #393939);
+            color: inherit;
+            border: 1px solid var(--secondaryColor, #616161);
+            border-radius: 4px;
+            font-size: 16px;
+        }
+        .mcOrderToolbar .dropdown-menu {
+            min-width: 155px;
+            padding: 4px;
+            color: inherit;
+            background: var(--primaryColor, #222);
+            border-color: var(--secondaryColor, #606060);
+        }
+        .mcOrderToolbar .dropdown-menu button {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            padding: 8px;
+            border: 0;
+            border-radius: 3px;
+            font-size: 13px;
+            background: transparent;
+            color: inherit;
+        }
+        .mcOrderToolbar .dropdown-toggle:hover, .mcOrderToolbar .open .dropdown-toggle,
+        .mcOrderToolbar .dropdown-menu button:hover, .mcOrderToolbar .dropdown-menu button:focus {
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            border-color: var(--accentColorContrast, #80c7ff);
+        }
+        .mcSettingsHelp {
+            opacity: 0.8;
+            font-size: 12px;
+            margin: 0;
         }
         .mcOrderList {
             list-style: none;
             padding: 0;
             margin: 0;
-            min-height: 26px;
-            display: flex;
-            flex-direction: column;
         }
         .mcOrderItem {
-            box-sizing: border-box;
             display: flex;
             align-items: center;
-            gap: 6px;
-            min-height: 26px;
+            gap: 8px;
+            min-height: 35px;
+            padding: 0 10px;
+            border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+            cursor: grab;
         }
         .mcOrderHandle {
-            box-sizing: border-box;
-            font-size: 16px;
-            width: 22px;
-            height: 22px;
+            flex: 0 0 22px;
+            height: 30px;
             padding: 0;
-            flex-shrink: 0;
-            cursor: grab;
             color: inherit;
             background: transparent;
             border: none;
-            border-radius: 0;
+            cursor: grab;
+        }
+        .mcOrderHandle::before {
+            content: "";
+            display: block;
+            margin: auto;
+            width: 12px;
+            height: 18px;
+            background: radial-gradient(circle, currentColor 1.5px, transparent 1.8px) 0 0 / 6px 6px;
+            opacity: 0.8;
         }
         .mcOrderHandle:hover {
-            background: rgba(255, 255, 255, 0.12);
+            color: var(--accentColorContrast, #80c7ff);
         }
         .mcOrderHandle:focus-visible {
-            outline: 2px solid #80c7ff;
-            outline-offset: 2px;
+            outline: 2px solid var(--accentColorContrast, #80c7ff);
         }
         .mcOrderPosition {
             min-width: 16px;
@@ -9815,98 +11297,233 @@ function applyStyles() {
             overflow-wrap: anywhere;
         }
         .mcOrderDragging {
-            opacity: 0.35;
+            opacity: 0.5;
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
         }
-        .mcOrderDraggingList {
-            outline: 1px dashed rgba(128, 199, 255, 0.65);
-            outline-offset: 3px;
+        .mcOrderPreview {
+            padding: 10px 12px 12px;
+            background: color-mix(in srgb, currentColor 4%, transparent);
+            font-size: 12px;
         }
-        @media (max-width: 650px) {
-            .mcOrderEditors {
-                grid-template-columns: minmax(0, 1fr);
-            }
+        #mcOrderQuizBarPreview {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+            margin-top: 7px;
+            padding: 6px;
+            border-radius: 4px;
+            background: rgba(0, 0, 0, 0.3);
         }
-        #mcDocumentationContainer pre {
-            background-color: inherit;
-            color: inherit;
-            border: 0;
+        #mcOrderQuizBarPreview > span {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex: 1 0 30px;
+            min-height: 32px;
+            border-radius: 3px;
+            background: color-mix(in srgb, currentColor 10%, transparent);
+        }
+        .mcInfoColumns {
+            align-items: stretch;
+        }
+        .mcSettingsPanel {
+            min-width: 0;
+            overflow: hidden;
+            background: var(--primaryColor, #303030);
+            border-radius: 4px;
+        }
+        .mcSettingsPanel > h4 {
+            display: flex;
+            align-items: center;
+            gap: 8px;
             margin: 0;
-            padding: 0;
+            padding: 9px 10px;
+            background: rgba(0, 0, 0, 0.18);
+            font-size: 14px;
+            font-weight: 600;
         }
-        #mcStorageContainer {
+        .mcSettingsPanel > h4 > i {
+            opacity: 0.8;
+        }
+        .mcInfoIdentity, .mcInfoLinks, .mcSettingsToolbar, .mcStorageActions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+        }
+        .mcInfoIdentity {
+            padding: 14px;
+            gap: 12px;
+        }
+        .mcInfoIdentity > i {
+            padding: 10px;
+            border-radius: 4px;
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            font-size: 22px;
+        }
+        .mcInfoIdentity strong {
+            font-size: 18px;
+            font-weight: 500;
+        }
+        .mcInfoLinks {
+            margin-left: auto;
+            gap: 14px;
+        }
+        .mcInfoIdentity strong + div, #mcStorageConfirm > span, #mcStorageSize, .mcStorageSize {
+            font-size: 12px;
+            color: color-mix(in srgb, currentColor 82%, transparent);
+        }
+        .mcInfoColumns > .mcSettingsPanel {
             display: flex;
             flex-direction: column;
-            gap: 10px;
-            margin: 10px 0;
         }
-        .mcStorageToolbar, .mcStorageActions, .mcStorageRow {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-        .mcStorageToolbar {
-            justify-content: space-between;
-            flex-wrap: wrap;
-        }
-        .mcStorageToolbar h4 {
-            margin: 0 0 3px;
-        }
-        .mcStorageActions {
-            flex-wrap: wrap;
-        }
-        #mcLocalStorageImportFile {
-            display: none;
-        }
-        #mcStorageSummary, .mcStorageSize {
-            font-variant-numeric: tabular-nums;
-            opacity: .75;
-        }
-        #mcStorageList {
-            list-style: none;
-            margin: 0;
-            padding: 0;
-        }
-        #mcStorageList > li + li {
-            border-top: 1px solid var(--secondaryColor, #6d6d6d);
-        }
-        .mcStorageRow {
-            padding: 4px 0;
-        }
-        .mcStorageToggle {
-            display: flex;
+        .mcInfoFields {
+            display: grid;
             flex: 1;
-            align-items: center;
-            gap: 8px;
-            min-width: 0;
-            padding: 2px 0;
-            color: inherit;
-            background: transparent;
-            border: 0;
-            text-align: left;
+            gap: 10px;
+            padding: 10px 13px;
         }
-        .mcStorageToggle > i {
-            flex: 0 0 12px;
+        .mcInfoColumns label, .mcOrderToggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin: 0;
+            font-weight: normal;
+        }
+        .mcInfoFields label {
+            flex-wrap: wrap;
+        }
+        .mcInfoFields input {
+            background: var(--primaryColor, #242424);
+            color: inherit;
+            border-color: var(--secondaryColor, #666);
+        }
+        #mcCommandPrefixInput {
+            width: 50px;
             text-align: center;
         }
-        .mcStorageKey, #mcStorageList pre {
+        #mcMalClientIdInput {
+            width: 250px;
+            max-width: 100%;
+        }
+        .mcInfoOptions label, .mcStorageEntry {
+            min-height: 34px;
+            padding: 5px 11px;
+            border: 0;
+            border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+            cursor: pointer;
+        }
+        .mcInfoOptions label:hover, .mcStorageEntry:hover,
+        .mcOrderItem:hover, #mcAlertsTable tbody tr:hover {
+            background: color-mix(in srgb, currentColor 4%, transparent);
+        }
+        :is(.mcInfoOptions, .mcOrderToggle) input[type="checkbox"] {
+            appearance: none;
+            flex: 0 0 35px;
+            width: 35px;
+            height: 19px;
+            margin: 0;
+            padding: 3px;
+            border: 0;
+            border-radius: 12px;
+            background: #686b6f;
+            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+            cursor: pointer;
+        }
+        :is(.mcInfoOptions, .mcOrderToggle) input::before {
+            content: "";
+            display: block;
+            width: 13px;
+            height: 13px;
+            border-radius: 50%;
+            background: white;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+        }
+        :is(.mcInfoOptions, .mcOrderToggle) input:checked {
+            background: var(--accentColor, #337ab7);
+        }
+        :is(.mcInfoOptions, .mcOrderToggle) input:checked::before {
+            margin-left: auto;
+        }
+        :is(.mcInfoOptions, .mcOrderToggle) input:hover, :is(.mcInfoOptions, .mcOrderToggle) input:focus-visible, .mcStorageEntry:focus-visible {
+            outline: 2px solid var(--accentColorContrast, #80c7ff);
+        }
+        #mcStorageContainer [hidden] {
+            display: none;
+        }
+        .mcSettingsToolbar > p {
+            margin: 0;
+        }
+        .mcSettingsToolbar {
+            justify-content: space-between;
+        }
+        #mcStorageDelete {
+            flex: 0 0 28px;
+            align-self: stretch;
+            margin: -7px -6px -7px -2px;
+        }
+        #mcStorageSummary, #mcStorageSize, .mcStorageSize {
+            font-variant-numeric: tabular-nums;
+        }
+        .mcStorageBrowser {
+            display: grid;
+            gap: 12px;
+            grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
+            align-items: start;
+            --mcStorageHeight: clamp(220px, 46dvh, 460px);
+        }
+        .mcStorageBrowser:has(#mcStorageValue[hidden]) {
+            grid-template-columns: minmax(0, 1fr);
+        }
+        #mcStorageList, #mcStoragePreview {
+            overflow: auto;
+            max-height: var(--mcStorageHeight);
+        }
+        .mcStorageEntry {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            color: inherit;
+            background: transparent;
+            text-align: left;
+        }
+        .mcStorageEntry:focus-visible {
+            outline-offset: -2px;
+        }
+        .mcStorageEntry.selected {
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            box-shadow: inset 3px 0 var(--accentColorContrast, #80c7ff);
+        }
+        .mcStorageEntry span, #mcStorageKey {
             overflow-wrap: anywhere;
         }
-        .mcStorageSize {
+        #mcStorageSize, .mcStorageSize {
+            margin-left: auto;
             white-space: nowrap;
         }
-        .mcStorageDelete:hover {
-            color: #d9534f;
+        #mcStorageHint, .mcStorageBrowser .mcSettingsToolbar, #mcStorageList:not(:has(button)) {
+            padding: 12px;
         }
-        #mcStorageList pre {
-            max-height: 260px;
-            overflow: auto;
-            color: inherit;
-            background: rgba(0, 0, 0, .18);
+        #mcStoragePreview {
+            padding: 12px;
+            margin: 0;
             border: 0;
             border-radius: 0;
-            margin: 0 0 6px;
-            padding: 8px;
+            background: rgba(0, 0, 0, 0.22);
+            color: var(--accentColorContrast, #b5ddff);
             white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            word-break: normal;
+        }
+        @media (max-width: 620px) {
+            .mcSettingsColumns, .mcStorageBrowser {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            #mcStorageList {
+                max-height: 200px;
+            }
         }
     `;
     if (backgroundURL) css += `
@@ -9964,15 +11581,12 @@ function applyStyles() {
         `;
     }
     let style = document.getElementById("megaCommandsStyle");
-    if (style) {
-        style.textContent = css.trim();
-    }
-    else {
+    if (!style) {
         style = document.createElement("style");
         style.id = "megaCommandsStyle";
-        style.textContent = css.trim();
         document.head.appendChild(style);
     }
+    style.textContent = css.trim();
 }
 
 startScript();
