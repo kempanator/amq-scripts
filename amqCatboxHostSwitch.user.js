@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AMQ Catbox Host Switch
 // @namespace    https://github.com/kempanator
-// @version      0.22
-// @description  Pin a Catbox host in AMQ's Video Host Connections panel
+// @version      0.23
+// @description  Pin a host location in AMQ's Video Host Connections panel
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
 // @grant        none
@@ -21,8 +21,12 @@ Features:
 "use strict";
 if (typeof Listener === "undefined") return;
 
-const hostNames = ["", "EU", "NA1", "NA2"];
-let pinnedHost;
+const hostLocations = {
+    EU: "Europe",
+    NA1: "North America West",
+    NA2: "North America East"
+};
+let videoHost;
 
 // Initialize once AMQ finishes loading
 function startScript() {
@@ -41,11 +45,11 @@ function startScript() {
 
 // Setup
 function setup() {
-    pinnedHost = loadHost();
+    loadSettings();
     installHostOverride();
     addHostControls();
     updateControls();
-    if (pinnedHost) videoResolver.updateActiveHost();
+    if (videoHost) videoResolver.updateActiveHost();
 
     applyStyles();
     AMQ_addScriptData({
@@ -57,29 +61,45 @@ function setup() {
     });
 }
 
-// Use automatic selection when the saved host is missing or invalid
-function loadHost() {
+// Read a JSON object from localStorage, returning an empty object if invalid
+function readStorageObject(key) {
+    let value;
     try {
-        const host = JSON.parse(localStorage.getItem("catboxHostSwitch"))?.catboxHost;
-        return Number.isInteger(host) && videoResolver.hostOrder.includes(hostNames[host]) ? hostNames[host] : "";
+        value = JSON.parse(localStorage.getItem(key));
     }
     catch {
-        return "";
+        return {};
     }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return value;
+}
+
+// Restore the pinned host, using automatic selection when it is missing or invalid
+function loadSettings() {
+    const savedSettings = readStorageObject("catboxHostSwitch");
+    const host = savedSettings.videoHost;
+    videoHost = typeof host === "string" && videoResolver.hostOrder.includes(host) ? host : "";
+}
+
+// Save the pinned host for the next session
+function saveSettings() {
+    localStorage.setItem("catboxHostSwitch", JSON.stringify({
+        videoHost
+    }));
 }
 
 // Keep AMQ's normal host updates, including the footer indicator and connection tests
 function installHostOverride() {
     const checkHostPassedCheck = videoResolver.checkHostPassedCheck;
     videoResolver.checkHostPassedCheck = function (host) {
-        return pinnedHost ? host === pinnedHost : checkHostPassedCheck.call(this, host);
+        return videoHost ? host === videoHost : checkHostPassedCheck.call(this, host);
     };
 
     // Fully qualified quiz URLs bypass AMQ's selected endpoint
     const getNextVideoId = MoeVideoPlayer.prototype.getNextVideoId;
     MoeVideoPlayer.prototype.getNextVideoId = function () {
         const url = getNextVideoId.apply(this, arguments);
-        if (!pinnedHost || this.host !== "catbox") return url;
+        if (!videoHost || this.host !== "catbox") return url;
         return url.replace(/^https:\/\/[\w-]+\.animemusicquiz\.com\//i, videoResolver.targetEndpoint);
     };
 }
@@ -90,7 +110,7 @@ function addHostControls() {
         const row = videoConnectionStatus.hostStatusRows[host];
         $(`<button type="button" class="chsPin"><i class="fa fa-thumb-tack" aria-hidden="true"></i></button>`)
             .val(host)
-            .on("click", () => selectHost(host === pinnedHost ? "" : host))
+            .on("click", () => selectHost(host === videoHost ? "" : host))
             .insertAfter(row.$body);
     }
     $(`<button type="button" id="chsAutomatic"><i class="fa fa-fw" aria-hidden="true"></i> Automatic</button>`)
@@ -100,21 +120,23 @@ function addHostControls() {
 
 // Change the active host immediately and remember the choice for next time
 function selectHost(host) {
-    pinnedHost = host;
+    videoHost = host;
     videoResolver.updateActiveHost();
     updateControls();
-    localStorage.setItem("catboxHostSwitch", JSON.stringify({ catboxHost: hostNames.indexOf(host) }));
+    saveSettings();
 }
 
-// Highlight the current mode and explain how to release an active pin
+// Highlight the current mode and include the region in each pin tooltip
 function updateControls() {
     $(".chsPin").each(function () {
-        const selected = this.value === pinnedHost;
+        const host = this.value;
+        const selected = host === videoHost;
+        const label = Object.hasOwn(hostLocations, host) ? `${host} - ${hostLocations[host]}` : host;
         this.classList.toggle("chsSelected", selected);
-        this.title = (selected ? "Unpin " : "Pin ") + this.value;
+        this.title = (selected ? "Unpin " : "Pin ") + label;
     });
-    $("#chsAutomatic").toggleClass("chsSelected", !pinnedHost)
-        .find("i").toggleClass("fa-check-square-o", !pinnedHost).toggleClass("fa-square-o", !!pinnedHost);
+    $("#chsAutomatic").toggleClass("chsSelected", !videoHost)
+        .find("i").toggleClass("fa-check-square-o", !videoHost).toggleClass("fa-square-o", !!videoHost);
 }
 
 // Apply the host panel styles without adding duplicate style elements
