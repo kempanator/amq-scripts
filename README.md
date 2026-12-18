@@ -10,6 +10,9 @@ click on a script name below to install
 ### [AMQ Avatar Store Plus](https://github.com/kempanator/amq-scripts/raw/main/amqAvatarStorePlus.user.js)
 - More features for the avatar store https://imgur.com/a/Z2MFTiv
 
+### [AMQ Catbox Host Switch](https://github.com/kempanator/amq-scripts/raw/main/amqCatboxHostSwitch.user.js)
+- Force a specific host for AMQ songs https://imgur.com/a/3osEvqb
+
 ### [AMQ Chat Plus](https://github.com/kempanator/amq-scripts/raw/main/amqChatPlus.user.js)
 - Customizable chat/dms https://imgur.com/FAT78Ep
 
@@ -23,7 +26,7 @@ click on a script name below to install
 - A fully automatic guess counter for your team in new game mode https://imgur.com/a/OqrQ6nI
 
 ### [AMQ Notification Sounds](https://github.com/kempanator/amq-scripts/raw/main/amqNotificationSounds.user.js)
-- Play notification sounds on certain game events
+- Play notification sounds on certain game events https://imgur.com/a/yBEnxVd
 
 ### [AMQ Play Button Shortcuts](https://github.com/kempanator/amq-scripts/raw/main/amqPlayButtonShortcuts.user.js)
 - Add Solo, Multiplayer, Nexus shortcuts to the play button https://imgur.com/a/9nmYmSt
