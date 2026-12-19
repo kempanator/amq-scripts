@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Mega Commands
 // @namespace    https://github.com/kempanator
-// @version      0.187
+// @version      0.188
 // @description  Commands for AMQ Chat
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -1706,7 +1706,7 @@ const commandRegistry = [
         run(context) {
             const matches = context.args.length ? resolveNameOrIdList(context, idTranslator.genreNames) : [];
             if (!matches) return;
-            return changeGameSettings({ genre: matches.map(result => ({ id: String(result.id), state: 1 })) });
+            return changeGameSettings({ genre: matches.map(result => ({ id: result.id, state: 1 })) });
         },
     },
     {
@@ -1721,7 +1721,7 @@ const commandRegistry = [
         run(context) {
             const matches = context.args.length ? resolveNameOrIdList(context, idTranslator.tagNames) : [];
             if (!matches) return;
-            return changeGameSettings({ tags: matches.map(result => ({ id: String(result.id), state: 1 })) });
+            return changeGameSettings({ tags: matches.map(result => ({ id: result.id, state: 1 })) });
         },
     },
     {
@@ -3640,7 +3640,7 @@ const commandRegistry = [
             if (!anime) return reply("invalid anilist id", true);
             const genreIdsByName = {};
             for (const [genreId, genreName] of Object.entries(idTranslator.genreNames)) {
-                genreIdsByName[genreName] = genreId;
+                genreIdsByName[genreName] = Number(genreId);
             }
             const seasonIndexes = { WINTER: 0, SPRING: 1, SUMMER: 2, FALL: 3 };
             return changeGameSettings(settings => {
@@ -4631,15 +4631,14 @@ function decodeSavedGameSettingsArray(value, template, path) {
     return entries;
 }
 
-// Preserve filter IDs in either supported representation while discarding unknown fields
+// Normalize saved filter IDs to the numeric values AMQ accepts
 function decodeSavedGameFilters(value) {
     const entries = [];
     for (const entry of value) {
         if (!isStoredRecord(entry) || ![1, 2, 3].includes(entry.state)) return;
-        const numericString = typeof entry.id === "string" && /^\d+$/.test(entry.id);
-        const numericId = Number.isSafeInteger(entry.id) && entry.id >= 0;
-        if (!numericString && !numericId) return;
-        entries.push({ id: entry.id, state: entry.state });
+        const id = typeof entry.id === "string" && /^\d+$/.test(entry.id) ? Number(entry.id) : entry.id;
+        if (!Number.isSafeInteger(id) || id < 0) return;
+        entries.push({ id, state: entry.state });
     }
     return entries;
 }
@@ -6373,9 +6372,8 @@ function getCommandPickerEntries(query, type) {
         && (commands || entry === voteCommand || entry.aliases[0] === "commands")
         && (!entry.pickerAvailable || entry.pickerAvailable(type));
     if (!query) {
-        return ["volume", "skip", "ready", "nexus", "roll", "dropdown", "commands"]
+        return ["autokey", "automute", "roll", "volume", "dropdown", "relog"]
             .map(name => commandRouter.get(name))
-            .concat(voteCommand)
             .filter(isAvailable);
     }
 
@@ -6476,6 +6474,7 @@ function setupCommandPicker() {
         if (!commandPickerEnabled || /\s/.test(text)) return close();
         const personal = text.startsWith(commandPrefix);
         const matchesVote = text.startsWith(voteCommand.prefix)
+            && text.length > voteCommand.prefix.length
             && voteCommand.aliases[0].startsWith(text.slice(voteCommand.prefix.length).toLowerCase());
         if (!personal && !matchesVote) return close();
         activeInput = input;
@@ -6601,13 +6600,12 @@ function bindCommandBrowser() {
         "Utilities": "wrench",
     };
     let matches = [];
-    let selected = entries.find(entry => !entry.prefix && entry.aliases[0] === "volume");
+    let selected;
     let copyTimer;
 
     for (const category of [...new Set(entries.map(entry => entry.category || "Utilities"))].sort()) {
         $("<option>", { value: category, text: category }).appendTo($category);
     }
-    $category.val("Playback");
 
     function resetCopy() {
         clearTimeout(copyTimer);
@@ -6803,12 +6801,10 @@ function commandWindowTemplate() {
                             <div class="mcDocumentationToolbar">
                                 <div>
                                     <i class="fa fa-search" aria-hidden="true"></i>
-                                    <label for="mcDocumentationSearch" class="sr-only">Search commands</label>
                                     <input type="search" id="mcDocumentationSearch" class="form-control input-sm" placeholder="Search commands, aliases, or descriptions" autocomplete="off">
                                 </div>
                                 <div>
                                     <i id="mcCategoryIcon" class="fa" aria-hidden="true"></i>
-                                    <label for="mcDocumentationCategory" class="sr-only">Command category</label>
                                     <select id="mcDocumentationCategory" class="form-control input-sm">
                                         <option value="">All categories</option>
                                     </select>
@@ -6900,7 +6896,6 @@ function commandWindowTemplate() {
                                         <small id="mcStorageSize"></small>
                                         <button type="button" id="mcStorageDelete" title="Delete this entry" hidden>
                                             <i class="fa fa-trash" aria-hidden="true"></i>
-                                            <span class="sr-only">Delete this entry</span>
                                         </button>
                                     </h4>
                                     <div id="mcStorageHint">Select an entry to preview its value.</div>
@@ -7739,14 +7734,12 @@ function orderToolbarTemplate(prefix, title, icon) {
     return /*html*/`
         <div class="mcOrderToolbar">
             <h4><i class="fa fa-fw fa-${icon}" aria-hidden="true"></i> ${title}</h4>
-            <label class="mcOrderToggle" title="Custom order">
+            <label class="mcOrderToggle" title="Enable/disable custom order">
                 <input type="checkbox" id="${prefix}Checkbox">
-                <span class="sr-only">Custom order for ${title}</span>
             </label>
             <div class="dropdown">
-                <button type="button" class="dropdown-toggle" data-toggle="dropdown" title="${title} actions">
+                <button type="button" class="dropdown-toggle" data-toggle="dropdown">
                     <i class="fa fa-ellipsis-h" aria-hidden="true"></i>
-                    <span class="sr-only">${title} actions</span>
                 </button>
                 <div class="dropdown-menu dropdown-menu-right">
                     <button type="button" id="${prefix}RefreshButton" title="Find new items and reapply the current order"><i class="fa fa-fw fa-refresh" aria-hidden="true"></i> Refresh</button>
@@ -7782,7 +7775,6 @@ function buildAlertsTab() {
                 <td>
                     <label>
                         <input type="checkbox" id="${id}${suffix}Checkbox" data-action="${action}" data-delivery="${delivery}">
-                        <span class="sr-only">${title} · ${suffix}</span>
                     </label>
                 </td>
             `;
@@ -9293,8 +9285,8 @@ function matchSettingsToAnime(anime, numSongs) {
             settings.songType.standardValue = { openings: true, endings: true, inserts: true };
             settings.vintage.advancedValueList = [];
             settings.vintage.standardValue = { seasons: data.seasons, years: data.years };
-            settings.genre = data.genre.map((x) => ({ id: String(x), state: 1 }));
-            settings.tags = data.tags ? data.tags.map((x) => ({ id: String(x), state: 1 })) : [];
+            settings.genre = data.genre.map(id => ({ id, state: 1 }));
+            settings.tags = data.tags ? data.tags.map(id => ({ id, state: 1 })) : [];
             return { songSelection: settings.songSelection, songType: settings.songType, vintage: settings.vintage, genre: settings.genre, tags: settings.tags };
         });
     }
@@ -9316,8 +9308,8 @@ function matchSettingsToType(type, numSongs) {
         settings.songType.advancedValue = { openings: 0, endings: 0, inserts: 0, random: numSongs };
         settings.vintage.advancedValueList = [];
         settings.vintage.standardValue = { seasons: data.seasons, years: data.years };
-        settings.genre = data.genre.map((x) => ({ id: String(x), state: 1 }));
-        settings.tags = data.tags ? data.tags.map((x) => ({ id: String(x), state: 1 })) : [];
+        settings.genre = data.genre.map(id => ({ id, state: 1 }));
+        settings.tags = data.tags ? data.tags.map(id => ({ id, state: 1 })) : [];
         return { songSelection: settings.songSelection, songType: settings.songType, vintage: settings.vintage, genre: settings.genre, tags: settings.tags };
     });
 }
@@ -10519,6 +10511,11 @@ function registerScriptInfo() {
 // Apply styles
 function applyStyles() {
     let css = /*css*/ `
+        :where(#mcSettingsModal, .mcCommandPicker),
+        :where(#mcSettingsModal, .mcCommandPicker) * {
+            scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent;
+            scrollbar-width: thin;
+        }
         #mcTabContainer > .tab {
             display: flex;
             align-items: flex-start;
@@ -10875,8 +10872,6 @@ function applyStyles() {
         #mcDocumentationResults,
         #mcDocumentationDetail {
             overflow-y: auto;
-            scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent;
-            scrollbar-width: thin;
         }
         .mcDocumentationRow {
             display: block;
