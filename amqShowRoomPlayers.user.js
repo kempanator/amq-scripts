@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Show Room Players
 // @namespace    https://github.com/kempanator
-// @version      0.36
+// @version      0.37
 // @description  Adds extra functionality to room tiles
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -59,7 +59,7 @@ function initializeState() {
 function installHooks() {
     // Override updateFriends function to also show invisible friends
     RoomTile.prototype.updateFriends = function () {
-        this._friendsInGameMap = {};
+        this._friendsInGameMap = Object.create(null);
         for (const player of this._friendNames) {
             if (socialTab.isFriend(player)) {
                 this._friendsInGameMap[player] = true;
@@ -469,6 +469,8 @@ function createBaseStyles() {
         .rbrPlayerListContainer {
             padding: 10px;
             transition: opacity .2s linear;
+            scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent;
+            scrollbar-width: thin;
         }
     `;
 }
