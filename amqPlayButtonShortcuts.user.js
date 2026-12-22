@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Play Button Shortcuts
 // @namespace    https://github.com/kempanator
-// @version      0.11
+// @version      0.12
 // @description  Choose which game mode shortcuts appear on the play button
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -22,7 +22,8 @@ const SHORTCUTS = [
     { key: "nexus", label: "Nexus", enabledByDefault: true, open: () => viewChanger.changeView("nexus") },
     { key: "amqdle", label: "AMQdle", enabledByDefault: false, open: () => $("#amqdleModal").modal("show") }
 ];
-let settings;
+let enabledShortcuts;
+let showAmqdleMenuButton;
 
 // Initialize once AMQ finishes loading
 function startScript() {
@@ -41,14 +42,13 @@ function startScript() {
 
 // Restore shortcut preferences and build the settings and Play controls
 function setup() {
-    settings = loadSettings();
+    loadSettings();
     createGraphicsSettings();
     bindSettingsControls();
     updateSettingsControls();
     createPlayButton();
     updateShortcutButtons();
     applyStyles();
-    window.addEventListener("amq:elodie-style-changed", applyStyles);
     AMQ_addScriptData({
         name: "Play Button Shortcuts",
         author: "kempanator",
@@ -110,17 +110,17 @@ function createGraphicsSettingsSection(prefix, title) {
 function bindSettingsControls() {
     $("#pbsSettings").on("change", "input[data-setting]", function () {
         const shortcut = this.dataset.setting;
-        if (this.checked) settings.enabledShortcuts.add(shortcut);
-        else settings.enabledShortcuts.delete(shortcut);
+        if (this.checked) enabledShortcuts.add(shortcut);
+        else enabledShortcuts.delete(shortcut);
         saveSettings();
         updateShortcutButtons();
     });
 
     const $amqdleMenuButton = $("#mpAMQdleButton");
-    $amqdleMenuButton.toggle(settings.showAmqdleMenuButton);
-    $("#pbsShowAMQdleMenuButtonCheckbox").prop("checked", settings.showAmqdleMenuButton).on("change", function () {
-        settings.showAmqdleMenuButton = this.checked;
-        $amqdleMenuButton.toggle(settings.showAmqdleMenuButton);
+    $amqdleMenuButton.toggle(showAmqdleMenuButton);
+    $("#pbsShowAMQdleMenuButtonCheckbox").prop("checked", showAmqdleMenuButton).on("change", function () {
+        showAmqdleMenuButton = this.checked;
+        $amqdleMenuButton.toggle(showAmqdleMenuButton);
         saveSettings();
     });
 }
@@ -128,7 +128,7 @@ function bindSettingsControls() {
 // Reflect the current shortcut preferences in their controls
 function updateSettingsControls() {
     $("#pbsSettings input[data-setting]").each(function () {
-        this.checked = settings.enabledShortcuts.has(this.dataset.setting);
+        this.checked = enabledShortcuts.has(this.dataset.setting);
     });
 }
 
@@ -145,24 +145,22 @@ function readStorageObject(key) {
     return value;
 }
 
-// Restore both preferences from one settings object
+// Restore both shortcut preferences
 function loadSettings() {
     const savedSettings = readStorageObject("playButtonShortcuts");
     const savedShortcuts = savedSettings.enabledShortcuts;
     const shortcuts = Array.isArray(savedShortcuts)
         ? SHORTCUTS.filter(shortcut => savedShortcuts.includes(shortcut.key))
         : SHORTCUTS.filter(shortcut => shortcut.enabledByDefault);
-    return {
-        enabledShortcuts: new Set(shortcuts.map(shortcut => shortcut.key)),
-        showAmqdleMenuButton: savedSettings.showAmqdleMenuButton !== false
-    };
+    enabledShortcuts = new Set(shortcuts.map(shortcut => shortcut.key));
+    showAmqdleMenuButton = savedSettings.showAmqdleMenuButton !== false;
 }
 
 // Save the shortcut selection and native button visibility together
 function saveSettings() {
     localStorage.setItem("playButtonShortcuts", JSON.stringify({
-        enabledShortcuts: [...settings.enabledShortcuts],
-        showAmqdleMenuButton: settings.showAmqdleMenuButton
+        enabledShortcuts: [...enabledShortcuts],
+        showAmqdleMenuButton
     }));
 }
 
@@ -195,9 +193,9 @@ function createPlayButton() {
 function updateShortcutButtons() {
     const $shortcuts = $("#pbsShortcuts");
     $shortcuts.children(".gameModeShortcut").each(function () {
-        $(this).toggle(settings.enabledShortcuts.has(this.dataset.mode));
+        $(this).toggle(enabledShortcuts.has(this.dataset.mode));
     });
-    const count = settings.enabledShortcuts.size;
+    const count = enabledShortcuts.size;
     $shortcuts.toggle(count > 0).toggleClass("pbsCompact", count > 3);
     $("#mpPlayButton").toggleClass("pbsHasShortcuts", count > 0);
 }
@@ -278,15 +276,12 @@ function applyStyles() {
         }
     `;
     let style = document.getElementById("playButtonShortcutsStyle");
-    if (style) {
-        style.textContent = css.trim();
-    }
-    else {
+    if (!style) {
         style = document.createElement("style");
         style.id = "playButtonShortcutsStyle";
-        style.textContent = css.trim();
         document.head.appendChild(style);
     }
+    style.textContent = css.trim();
 }
 
 startScript();
