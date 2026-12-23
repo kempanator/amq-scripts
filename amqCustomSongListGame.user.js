@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Custom Song List Game
 // @namespace    https://github.com/kempanator
-// @version      0.120
+// @version      0.121
 // @description  Play a simulated AMQ solo or multiplayer quiz with a custom song list
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -56,7 +56,6 @@ const anisongdbSearchModes = {
     "ann song id": { label: "Ann Song Id", parameter: "ann_song_ids" },
     "amq song id": { label: "Amq Song Id", parameter: "amq_song_ids" }
 };
-const hostDict = { 1: "eudist.animemusicquiz.com", 2: "nawdist.animemusicquiz.com", 3: "naedist.animemusicquiz.com" };
 const ANIME_VINTAGE_SEASON_ORDER = { winter: 0, spring: 1, summer: 2, fall: 3 };
 const AMQ_VINTAGE_KEY_PREFIX = "song_library.anime_entry.vintage.";
 let CSLButtonCSS;
@@ -67,7 +66,6 @@ let editor;
 let songOrderType = "random";
 let startPointRange = [0, 100];
 let difficultyRange = [0, 100];
-let fileHostOverride = 0;
 let cslMediaPopoverButton;
 let autocompleteInput;
 let nextAutocompleteRequestAt = 0;
@@ -79,7 +77,7 @@ const cslSharedTitles = new WeakMap();
 
 const hotkeyActions = {
     cslgWindow: {
-        label: "Open This Window",
+        label: "Open this window",
         run: () => {
             $("#cslgSettingsModal").is(":visible") ? closeSettingsModal() : openSettingsModal();
         }
@@ -97,36 +95,38 @@ const hotkeyActions = {
         }
     },
     mergeAll: {
-        label: "Add All To Merged",
+        label: "Add all to merged",
         run: () => {
             mergeCurrentSongList();
         }
     },
     clearSongList: {
-        label: "Clear Song List",
+        label: "Clear song list",
         run: () => {
             if (quiz.inQuiz) return;
             clearCurrentSongList();
         }
     },
+    downloadSongList: {
+        label: "Download song list",
+        run: () => downloadCslPlaylist(false)
+    },
     transferMerged: {
-        label: "Transfer From Merged",
+        label: "Use merged list",
         run: () => {
             if (quiz.inQuiz) return;
             transferMergedToCurrentSongList();
         }
     },
     clearMerged: {
-        label: "Clear Merged",
+        label: "Clear merged",
         run: () => {
             clearMergedSongList();
         }
     },
     downloadMerged: {
-        label: "Download Merged",
-        run: () => {
-            downloadMergedSongList();
-        }
+        label: "Download merged",
+        run: () => downloadCslPlaylist(true)
     }
 };
 
@@ -926,16 +926,21 @@ function mergeCslAnimeAnswers(songs) {
     return songs;
 }
 
+// Identify the same recording in the same anime and song slot across lists
+function cslAppearanceKey(song) {
+    return JSON.stringify([
+        cslRecordingKey(song),
+        song.annId || song.malId || song.animeRomajiName,
+        song.songType,
+        song.songTypeNumber
+    ]);
+}
+
 // Merge repeated anime appearances while retaining separate playlist occurrences
 function mergeCslSongs(first, second) {
     const songsByAppearance = new Map();
     for (const song of [...first, ...second]) {
-        const key = JSON.stringify([
-            cslRecordingKey(song),
-            song.annId || song.malId || song.animeRomajiName,
-            song.songType,
-            song.songTypeNumber
-        ]);
+        const key = cslAppearanceKey(song);
         const existing = songsByAppearance.get(key);
         if (!existing) {
             // Only the top-level fields are replaced while merging duplicate appearances
@@ -943,6 +948,7 @@ function mergeCslSongs(first, second) {
             continue;
         }
         existing.amqSongId ??= song.amqSongId;
+        existing.songCategory ||= song.songCategory;
         existing.altAnimeNames = [...new Set([...existing.altAnimeNames, ...song.altAnimeNames])];
         existing.altAnimeNamesAnswers = [...new Set([...existing.altAnimeNamesAnswers, ...song.altAnimeNamesAnswers])];
     }
@@ -1135,6 +1141,7 @@ function normalizeCslSong(song) {
         songType,
         songTypeNumber,
         songDifficulty,
+        songCategory: cslText(song.songCategory ?? song.songInfo?.songCategory),
         animeType,
         animeVintage,
         annId: cslId(annId),
@@ -1288,137 +1295,189 @@ function createCslSettingsModal() {
                     </div>
                     <div class="modal-body">
                         <div id="cslgSongListContainer" class="tabSection" data-tab="cslgSongList">
-                            <div id="cslgSongListTopRow">
-                                <label class="cslgField cslgModeField">
-                                    <span class="sr-only">Mode</span>
-                                    <select id="cslgSongListModeSelect" class="form-control">
+                            <div class="cslgSettingsPanel">
+                                <div class="cslgToolbar" id="cslgSongListTopRow">
+                                    <select id="cslgSongListModeSelect" title="Song list mode">
                                         <option value="Anisongdb">AnisongDB</option>
                                         <option>Load File</option>
                                         <option>Previous Game</option>
                                         <option>Filter List</option>
                                     </select>
-                                </label>
-                                <div id="cslgSourceControls">
-                                    <div id="cslgAnisongdbSearchRow" class="cslgToolbar">
-                                        <select id="cslgAnisongdbModeSelect" class="form-control"></select>
-                                        <input id="cslgAnisongdbQueryInput" placeholder="Search AnisongDB" class="form-control" type="text">
-                                        <button id="cslgAnisongdbSearchButton" class="btn btn-default" type="button"><i class="fa fa-search" aria-hidden="true"></i> Search</button>
-                                        <button id="cslgAnisongdbToggleFiltersButton" class="btn btn-default" type="button">Filters <i class="fa fa-caret-down" aria-hidden="true"></i></button>
+                                    <div id="cslgAnisongdbSearchRow" class="cslgSourceRow">
+                                        <div class="cslgInputGroup">
+                                            <select id="cslgAnisongdbModeSelect" class="form-control"></select>
+                                            <input id="cslgAnisongdbQueryInput" placeholder="Search AnisongDB" class="form-control" type="text">
+                                            <button id="cslgAnisongdbSearchButton" class="btn btn-primary" type="button" title="Search AnisongDB"><i class="fa fa-search" aria-hidden="true"></i><span> Search</span></button>
+                                        </div>
+                                        <button id="cslgAnisongdbToggleFiltersButton" class="cslgFlat" type="button"><i class="fa fa-sliders" aria-hidden="true"></i> Filters</button>
                                     </div>
-                                    <div id="cslgFileUploadRow">
-                                        <label for="cslgFileUploadInput" class="sr-only">Upload song list JSON</label>
-                                        <input id="cslgFileUploadInput" type="file" accept=".json">
+                                    <div id="cslgFileUploadRow" class="cslgSourceRow">
+                                        <label for="cslgFileUploadInput" class="btn btn-default"><i class="fa fa-folder-open" aria-hidden="true"></i> Choose JSON file</label>
+                                        <input id="cslgFileUploadInput" type="file" accept=".json" hidden>
+                                        <small>AMQ, AnisongDB or a saved song list</small>
                                     </div>
-                                    <div id="cslgPreviousGameRow" class="cslgToolbar">
-                                        <select id="cslgPreviousGameSelect" class="form-control"></select>
-                                        <button id="cslgPreviousGameLoadButton" class="btn btn-default" type="button">Load</button>
+                                    <div id="cslgPreviousGameRow" class="cslgSourceRow">
+                                        <div class="cslgInputGroup">
+                                            <select id="cslgPreviousGameSelect" class="form-control"></select>
+                                            <button id="cslgPreviousGameLoadButton" class="btn btn-primary" type="button">Load</button>
+                                        </div>
                                     </div>
-                                    <div id="cslgFilterListRow" class="cslgToolbar">
-                                        <select id="cslgFilterModeSelect" class="form-control"><option>Keep</option><option>Remove</option></select>
-                                        <select id="cslgFilterKeySelect" class="form-control">
-                                            <option>Anime</option><option>Artist</option><option>Song Name</option>
-                                            <option>Song Type</option><option>Anime Type</option><option>Difficulty</option>
-                                            <option>Vintage</option><option>Rebroadcast</option><option>Dub</option>
-                                            <option>Correct</option><option>Incorrect</option>
-                                        </select>
-                                        <input id="cslgFilterListInput" class="form-control" type="text">
-                                        <button id="cslgFilterListApplyButton" class="btn btn-default" type="button">Apply</button>
-                                        <label class="cslgCheckbox"><input id="cslgFilterListMatchCaseCheckbox" type="checkbox"> Case sensitive</label>
+                                    <div id="cslgFilterListRow" class="cslgSourceRow">
+                                        <div class="cslgInputGroup">
+                                            <select id="cslgFilterModeSelect" class="form-control"><option>Keep</option><option>Remove</option></select>
+                                            <select id="cslgFilterKeySelect" class="form-control">
+                                                <option>Anime</option><option>Artist</option><option>Song Name</option>
+                                                <option>Song Type</option><option>Anime Type</option><option>Difficulty</option>
+                                                <option>Vintage</option><option>Rebroadcast</option><option>Dub</option>
+                                                <option>Correct</option><option>Incorrect</option>
+                                            </select>
+                                        </div>
+                                        <div class="cslgInputGroup">
+                                            <input id="cslgFilterListInput" placeholder="Filter value" class="form-control" type="text">
+                                            <input id="cslgFilterListMatchCaseCheckbox" type="checkbox" class="form-control" title="Case sensitive (off)">
+                                            <button id="cslgFilterListApplyButton" class="btn btn-primary" type="button">Apply</button>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="cslgAnisongdbFilterOptions" style="display: none;">
+                                    <div class="cslgFormRow">
+                                        <div class="cslgRowTitle">Matching</div>
+                                        <div class="cslgCheckGroup">
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbPartialMatchCheckbox" type="checkbox" checked> Partial match</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbMatchCaseCheckbox" type="checkbox"> Match case</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbIgnoreDuplicatesCheckbox" type="checkbox"> Ignore duplicates</label>
+                                        </div>
+                                    </div>
+                                    <div class="cslgFormRow">
+                                        <div class="cslgRowTitle">Song types</div>
+                                        <div class="cslgCheckGroup">
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbOpeningCheckbox" type="checkbox" checked> OP</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbEndingCheckbox" type="checkbox" checked> ED</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbInsertCheckbox" type="checkbox" checked> IN</label>
+                                        </div>
+                                    </div>
+                                    <div class="cslgFormRow">
+                                        <div class="cslgRowTitle">Broadcasts</div>
+                                        <div class="cslgCheckGroup">
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbNormalCheckbox" type="checkbox" checked> Normal</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbDubCheckbox" type="checkbox" checked> Dubs</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
+                                        </div>
+                                    </div>
+                                    <div class="cslgFormRow">
+                                        <div class="cslgRowTitle">Performance</div>
+                                        <div class="cslgCheckGroup">
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbStandardCheckbox" type="checkbox" checked> Standard</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbCharacterCheckbox" type="checkbox" checked> Character</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbChantingCheckbox" type="checkbox" checked> Chanting</label>
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbInstrumentalCheckbox" type="checkbox" checked> Instrumental</label>
+                                        </div>
+                                    </div>
+                                    <div class="cslgFormRow">
+                                        <div class="cslgRowTitle">Anime types</div>
+                                        <div id="cslgAnisongdbAnimeTypes" class="cslgCheckGroup">
+                                            <label class="cslgCheckbox"><input type="checkbox" value="tv" checked> TV</label>
+                                            <label class="cslgCheckbox"><input type="checkbox" value="movie" checked> Movie</label>
+                                            <label class="cslgCheckbox"><input type="checkbox" value="ova" checked> OVA</label>
+                                            <label class="cslgCheckbox"><input type="checkbox" value="ona" checked> ONA</label>
+                                            <label class="cslgCheckbox"><input type="checkbox" value="special" checked> Special</label>
+                                            <label class="cslgCheckbox" title="Includes Doujin and any unlisted or missing anime type"><input type="checkbox" value="other" checked> Other</label>
+                                        </div>
+                                    </div>
+                                    <div class="cslgFormRow">
+                                        <div class="cslgRowTitle">Credits</div>
+                                        <div class="cslgCreatorFilters">
+                                            <label class="cslgCheckbox"><input id="cslgAnisongdbArrangementCheckbox" type="checkbox" checked> Arrangements</label>
+                                            <label class="cslgLimitField"><span>Max other people</span><input id="cslgAnisongdbMaxOtherPeopleInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
+                                            <label class="cslgLimitField"><span>Min group members</span><input id="cslgAnisongdbMinGroupMembersInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
-                            <div id="cslgAnisongdbFilterOptions" style="display: none;">
-                                <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Matching</div>
-                                    <div class="cslgCheckGroup">
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbPartialMatchCheckbox" type="checkbox" checked> Partial match</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbMatchCaseCheckbox" type="checkbox"> Match case</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbIgnoreDuplicatesCheckbox" type="checkbox"> Ignore duplicates</label>
-                                    </div>
-                                </div>
-                                <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Song types</div>
-                                    <div class="cslgCheckGroup">
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbOpeningCheckbox" type="checkbox" checked> OP</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbEndingCheckbox" type="checkbox" checked> ED</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbInsertCheckbox" type="checkbox" checked> IN</label>
-                                    </div>
-                                </div>
-                                <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Broadcasts</div>
-                                    <div class="cslgCheckGroup">
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbNormalCheckbox" type="checkbox" checked> Normal</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbDubCheckbox" type="checkbox" checked> Dubs</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
-                                    </div>
-                                </div>
-                                <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Performance</div>
-                                    <div class="cslgCheckGroup">
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbStandardCheckbox" type="checkbox" checked> Standard</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbCharacterCheckbox" type="checkbox" checked> Character</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbChantingCheckbox" type="checkbox" checked> Chanting</label>
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbInstrumentalCheckbox" type="checkbox" checked> Instrumental</label>
-                                    </div>
-                                </div>
-                                <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Credits</div>
-                                    <div class="cslgCreatorFilters">
-                                        <label class="cslgCheckbox"><input id="cslgAnisongdbArrangementCheckbox" type="checkbox" checked> Arrangements</label>
-                                        <label class="cslgLimitField"><span>Max other people</span><input id="cslgAnisongdbMaxOtherPeopleInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
-                                        <label class="cslgLimitField"><span>Min group members</span><input id="cslgAnisongdbMinGroupMembersInput" class="form-control input-sm" type="text" inputmode="numeric" maxlength="2"></label>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="cslgActionRow">
-                                <strong id="cslgSongListCount">Songs: 0</strong>
-                                <button id="cslgSongListMergeAllButton" class="btn btn-default btn-sm cslgPush" type="button" title="Add all songs to the merged list"><i class="fa fa-plus" aria-hidden="true"></i> Merge</button>
-                                <button id="cslgClearSongListButton" class="btn btn-default btn-sm" type="button" title="Clear the current song list"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
-                            </div>
-                            <div class="cslgTableScroll">
-                                <table id="cslgSongListTable" class="amqScriptStripedTable cslgPlaylistTable">
+                            <div class="cslgSettingsPanel cslgPlaylistPanel">
+                                <h4>
+                                    <i class="fa fa-fw fa-music" aria-hidden="true"></i>
+                                    <span id="cslgSongListCount">0 songs</span>
+                                    <button id="cslgSongListMergeAllButton" class="cslgFlat cslgPush" type="button" title="Add all songs to the merged list"><i class="fa fa-plus" aria-hidden="true"></i> Merge</button>
+                                    <button id="cslgClearSongListButton" class="cslgFlat cslgClear" type="button" title="Clear the current song list"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
+                                </h4>
+                                <div id="cslgSongListWarning"></div>
+                                <table id="cslgSongListTable" class="cslgPlaylistTable">
                                     <thead></thead>
                                     <tbody></tbody>
                                 </table>
-                                <div id="cslgSongListWarning"></div>
+                                <p>No songs loaded.</p>
                             </div>
                         </div>
                         <div id="cslgQuizSettingsContainer" class="tabSection" data-tab="cslgQuizSettings">
-                            <div class="cslgToolbar">
-                                <label class="cslgField">
-                                    <span>Songs</span><input class="form-control" id="cslgQuizSongCountInput" type="number" min="1">
-                                </label>
-                                <label class="cslgField">
-                                    <span>Guess time (s)</span><input class="form-control" id="cslgQuizGuessTimeInput" type="number" min="1" max="99">
-                                </label>
-                                <label class="cslgField">
-                                    <span>Extra time (s)</span><input class="form-control" id="cslgQuizExtraGuessTimeInput" type="number" min="0" max="15">
-                                </label>
-                                <label class="cslgField">
-                                    <span>Scoring</span>
-                                    <select class="form-control" id="cslgQuizScoringSelect">
-                                        <option value="1">Count</option>
-                                        <option value="4">Lives</option>
-                                    </select>
-                                </label>
-                                <label id="cslgQuizStartingLivesLabel" class="cslgField" style="display: none;">
-                                    <span>Lives</span>
-                                    <select class="form-control" id="cslgQuizStartingLivesInput">
-                                        <option value="1">1</option>
-                                        <option value="2">2</option>
-                                        <option value="3" selected>3</option>
-                                        <option value="4">4</option>
-                                        <option value="5">5</option>
-                                    </select>
-                                </label>
+                            <div class="cslgSettingsPanel">
+                                <h4><i class="fa fa-fw fa-clock-o" aria-hidden="true"></i> Quiz setup</h4>
+                                <div class="cslgFields">
+                                    <label class="cslgField">
+                                        <span>Songs</span><input class="form-control input-sm" id="cslgQuizSongCountInput" type="number" min="1">
+                                    </label>
+                                    <label class="cslgField">
+                                        <span>Scoring</span>
+                                        <select class="form-control input-sm" id="cslgQuizScoringSelect">
+                                            <option value="1">Count</option>
+                                            <option value="4">Lives</option>
+                                        </select>
+                                    </label>
+                                    <label id="cslgQuizStartingLivesLabel" class="cslgField" style="display: none;">
+                                        <span>Starting lives</span>
+                                        <select class="form-control input-sm" id="cslgQuizStartingLivesInput">
+                                            <option value="1">1</option>
+                                            <option value="2">2</option>
+                                            <option value="3" selected>3</option>
+                                            <option value="4">4</option>
+                                            <option value="5">5</option>
+                                        </select>
+                                    </label>
+                                    <label class="cslgField">
+                                        <span>Guess time (s)</span><input class="form-control input-sm" id="cslgQuizGuessTimeInput" type="number" min="1" max="99">
+                                    </label>
+                                    <label class="cslgField">
+                                        <span>Extra time (s)</span><input class="form-control input-sm" id="cslgQuizExtraGuessTimeInput" type="number" min="0" max="15">
+                                    </label>
+                                </div>
+                                <div class="cslgFields">
+                                    <label class="cslgField">
+                                        <span>Song order</span>
+                                        <select class="form-control input-sm" id="cslgSongOrderSelect">
+                                            <option value="random">Random</option>
+                                            <option value="ascending">Ascending</option>
+                                            <option value="descending">Descending</option>
+                                        </select>
+                                    </label>
+                                    <label class="cslgField"><span>Sample point (%)</span><input class="form-control input-sm" id="cslgQuizSampleRangeInput" type="text"></label>
+                                    <label class="cslgCheckbox"><input id="cslgSettingsFastSkipCheckbox" type="checkbox"> Fast skip</label>
+                                    <label class="cslgCheckbox"><input id="cslgSettingsFullSongRangeCheckbox" type="checkbox"> Full song range</label>
+                                </div>
                             </div>
-                            <div>
+                            <div class="cslgSettingsPanel">
+                                <h4><i class="fa fa-fw fa-filter" aria-hidden="true"></i> Song filters <small id="cslgMatchCount"></small></h4>
                                 <div class="cslgFormRow">
                                     <div class="cslgRowTitle">Song types</div>
                                     <div class="cslgCheckGroup">
                                         <label class="cslgCheckbox"><input id="cslgSettingsOpeningCheckbox" type="checkbox" checked> OP</label>
                                         <label class="cslgCheckbox"><input id="cslgSettingsEndingCheckbox" type="checkbox" checked> ED</label>
                                         <label class="cslgCheckbox"><input id="cslgSettingsInsertCheckbox" type="checkbox" checked> IN</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Broadcast</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgSettingsDubCheckbox" type="checkbox" checked> Dubs</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
+                                    </div>
+                                </div>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">Performance</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox" title="Includes uncategorized songs"><input id="cslgSettingsStandardCheckbox" type="checkbox" checked> Standard</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsCharacterCheckbox" type="checkbox" checked> Character</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsChantingCheckbox" type="checkbox" checked> Chanting</label>
+                                        <label class="cslgCheckbox"><input id="cslgSettingsInstrumentalCheckbox" type="checkbox" checked> Instrumental</label>
                                     </div>
                                 </div>
                                 <div class="cslgFormRow">
@@ -1433,164 +1492,179 @@ function createCslSettingsModal() {
                                     </div>
                                 </div>
                                 <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Broadcast</div>
-                                    <div class="cslgCheckGroup">
-                                        <label class="cslgCheckbox"><input id="cslgSettingsDubCheckbox" type="checkbox" checked> Dubs</label>
-                                        <label class="cslgCheckbox"><input id="cslgSettingsRebroadcastCheckbox" type="checkbox" checked> Rebroadcasts</label>
-                                    </div>
-                                </div>
-                                <div class="cslgFormRow">
                                     <div class="cslgRowTitle">Past guesses</div>
                                     <div class="cslgCheckGroup">
                                         <label class="cslgCheckbox"><input id="cslgSettingsCorrectGuessCheckbox" type="checkbox" checked> Correct</label>
                                         <label class="cslgCheckbox"><input id="cslgSettingsIncorrectGuessCheckbox" type="checkbox" checked> Wrong</label>
                                     </div>
                                 </div>
-                                <div class="cslgFormRow">
-                                    <div class="cslgRowTitle">Gameplay</div>
-                                    <div class="cslgCheckGroup">
-                                        <label class="cslgCheckbox"><input id="cslgSettingsFastSkipCheckbox" type="checkbox"> Fast skip</label>
-                                        <label class="cslgCheckbox"><input id="cslgSettingsFullSongRangeCheckbox" type="checkbox"> Full song range</label>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="cslgToolbar">
-                                <label class="cslgField"><span>Sample point (%)</span><input class="form-control" id="cslgQuizSampleRangeInput" type="text"></label>
-                                <label class="cslgField"><span>Difficulty (%)</span><input class="form-control" id="cslgQuizDifficultyRangeInput" type="text"></label>
-                                <label class="cslgField">
-                                    <span>Song order</span>
-                                    <select class="form-control" id="cslgSongOrderSelect">
-                                        <option value="random">Random</option>
-                                        <option value="ascending">Ascending</option>
-                                        <option value="descending">Descending</option>
-                                    </select>
-                                </label>
-                                <label class="cslgField">
-                                    <span>File host</span>
-                                    <select class="form-control" id="cslgHostOverrideSelect">
-                                        <option value="0">Default</option>
-                                        <option value="1">EU (eudist)</option>
-                                        <option value="2">NA1 (nawdist)</option>
-                                        <option value="3">NA2 (naedist)</option>
-                                    </select>
+                                <label class="cslgFormRow">
+                                    <span class="cslgRowTitle">Difficulty (%)</span>
+                                    <input class="form-control input-sm" id="cslgQuizDifficultyRangeInput" type="text">
                                 </label>
                             </div>
-                            <small id="cslgMatchCount"></small>
                         </div>
                         <div id="cslgAnswerContainer" class="tabSection" data-tab="cslgAnswer">
-                            <div class="cslgActionRow">
-                                <h4>Answer replacements</h4>
-                                <span id="cslgAnswerStatus" class="cslgPush">No list loaded</span>
+                            <div class="cslgSettingsPanel" id="cslgAnswerEditor">
+                                <h4><i class="fa fa-fw fa-exchange" aria-hidden="true"></i> Answer replacements <small id="cslgAnswerStatus">No list loaded</small></h4>
+                                <div class="progress" id="cslgAnswerProgress"><div class="progress-bar progress-bar-success"></div></div>
+                                <div class="cslgToolbar">
+                                    <label class="cslgField"><span>Imported title</span><input id="cslgOldAnswerInput" class="form-control input-sm" type="text" placeholder="Choose a row or enter a title"></label>
+                                    <i class="fa fa-arrow-right" aria-hidden="true"></i>
+                                    <label class="cslgField"><span>Accepted answer</span><input id="cslgNewAnswerInput" class="form-control input-sm" type="text" placeholder="Search AMQ autocomplete"></label>
+                                    <button id="cslgApplyAnswerReplacementButton" class="btn btn-primary btn-sm" type="button">Apply</button>
+                                </div>
                             </div>
-                            <div class="progress" id="cslgAnswerProgress"><div class="progress-bar progress-bar-success"></div></div>
-                            <div class="cslgToolbar">
-                                <label class="cslgField"><span>Imported title</span><input id="cslgOldAnswerInput" class="form-control" type="text" placeholder="Choose a row or enter a title"></label>
-                                <label class="cslgField"><span>AMQ autocomplete</span><input id="cslgNewAnswerInput" class="form-control" type="text" placeholder="Replacement title"></label>
-                                <button id="cslgApplyAnswerReplacementButton" class="btn btn-primary" type="button">Apply</button>
+                            <div class="cslgSettingsPanel" id="cslgAnswerResults">
+                                <h4><i class="fa fa-fw fa-list-ul" aria-hidden="true"></i> Imported titles <small id="cslgAnswerReview"></small></h4>
+                                <div class="cslgAnswerScroll">
+                                    <table id="cslgAnswerTable">
+                                        <thead>
+                                            <tr>
+                                                <th class="oldName">Imported title</th>
+                                                <th class="newName">Accepted answer</th>
+                                                <th class="edit"></th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                        </tbody>
+                                    </table>
+                                </div>
                             </div>
-                            <div class="cslgTableScroll cslgAnswerScroll">
-                                <table id="cslgAnswerTable" class="amqScriptStripedTable">
-                                    <thead>
-                                        <tr>
-                                            <th class="oldName">Imported title</th>
-                                            <th class="newName">Accepted answer</th>
-                                            <th class="edit"></th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                    </tbody>
-                                </table>
-                            </div>
-                            <p class="help-block">Use this window to replace invalid answers from your imported song list with valid answers from AMQ's autocomplete. Apply an empty replacement to clear a saved answer.</p>
+                            <small class="cslgHint">Select a row to edit it. Apply an empty answer to clear its replacement.</small>
                         </div>
                         <div id="cslgMergeContainer" class="tabSection" data-tab="cslgMerge">
-                            <div class="cslgStack">
-                                <div class="cslgActionRow">
+                            <div class="cslgSettingsPanel" id="cslgMergeActions">
+                                <div class="cslgActions">
+                                    <i class="fa fa-fw fa-music" aria-hidden="true"></i>
                                     <strong id="cslgMergeCurrentCount">0 current songs</strong>
-                                    <button id="cslgMergeCurrentListButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Merge current list</button>
-                                    <button id="cslgUseMergedListButton" class="btn btn-primary cslgPush" type="button">Use merged list <i class="fa fa-arrow-right" aria-hidden="true"></i></button>
+                                    <button id="cslgMergeCurrentListButton" class="btn btn-default btn-sm cslgPush" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Merge current list</button>
                                 </div>
-                                <div class="cslgActionRow">
+                                <div class="cslgActions">
+                                    <i class="fa fa-fw fa-list" aria-hidden="true"></i>
                                     <strong id="cslgMergeTotalCount">0 merged songs</strong>
-                                    <button id="cslgMergeDownloadButton" class="btn btn-default btn-sm cslgPush" type="button"><i class="fa fa-download" aria-hidden="true"></i> Download JSON</button>
-                                    <button id="cslgMergeClearButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
+                                    <button id="cslgUseMergedListButton" class="btn btn-primary btn-sm cslgPush" type="button">Use merged list <i class="fa fa-arrow-right" aria-hidden="true"></i></button>
                                 </div>
                             </div>
-                            <div class="cslgTableScroll">
-                                <table id="cslgMergedSongListTable" class="amqScriptStripedTable cslgPlaylistTable">
+                            <div class="cslgSettingsPanel cslgPlaylistPanel">
+                                <h4>
+                                    <i class="fa fa-fw fa-list-ol" aria-hidden="true"></i> Merged list
+                                    <button id="cslgMergeDownloadButton" class="cslgFlat cslgPush" type="button" title="Download merged list"><i class="fa fa-download" aria-hidden="true"></i> JSON</button>
+                                    <button id="cslgMergeClearButton" class="cslgFlat cslgClear" type="button"><i class="fa fa-trash" aria-hidden="true"></i> Clear</button>
+                                </h4>
+                                <table id="cslgMergedSongListTable" class="cslgPlaylistTable">
                                     <thead></thead>
                                     <tbody></tbody>
                                 </table>
+                                <p>Add songs from the Song List tab.</p>
                             </div>
                         </div>
                         <div id="cslgHotkeyContainer" class="tabSection" data-tab="cslgHotkey">
-                            <table id="cslgHotkeyTable">
-                                <thead>
-                                    <tr>
-                                        <th>Action</th>
-                                        <th>Keybind</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                </tbody>
-                            </table>
+                            <div class="cslgSettingsColumns">
+                                <div class="cslgSettingsStack">
+                                    <div class="cslgSettingsPanel">
+                                        <h4><i class="fa fa-fw fa-gamepad" aria-hidden="true"></i> Quiz</h4>
+                                        <table><tbody id="cslgQuizHotkeys"></tbody></table>
+                                    </div>
+                                    <div class="cslgSettingsPanel">
+                                        <h4><i class="fa fa-fw fa-music" aria-hidden="true"></i> Song list</h4>
+                                        <table><tbody id="cslgListHotkeys"></tbody></table>
+                                    </div>
+                                </div>
+                                <div class="cslgSettingsPanel">
+                                    <h4><i class="fa fa-fw fa-link" aria-hidden="true"></i> Merge</h4>
+                                    <table><tbody id="cslgMergeHotkeys"></tbody></table>
+                                </div>
+                            </div>
+                            <small class="cslgHint">Select a shortcut and press the new keys. Esc cancels recording. Delete or Backspace clears the shortcut.</small>
                         </div>
                         <div id="cslgListImportContainer" class="tabSection" data-tab="cslgListImport">
-                            <h4>Import an anime list</h4>
-                            <div class="cslgToolbar">
-                                <div class="cslgField">
-                                    <select id="cslgListImportSourceSelect" class="form-control"><option value="myanimelist">MyAnimeList</option><option value="anilist">AniList</option></select>
+                            <div class="cslgSettingsPanel">
+                                <h4><i class="fa fa-fw fa-book" aria-hidden="true"></i> Import an anime list</h4>
+                                <div class="cslgToolbar">
+                                    <select id="cslgListImportSourceSelect" class="form-control input-sm"><option value="myanimelist">MyAnimeList</option><option value="anilist">AniList</option></select>
+                                    <input id="cslgListImportUsernameInput" class="form-control input-sm" type="text" placeholder="Username">
+                                    <button id="cslgListImportStartButton" class="btn btn-primary btn-sm" type="button"><i class="fa fa-download" aria-hidden="true"></i> Import</button>
                                 </div>
-                                <div class="cslgField"><input id="cslgListImportUsernameInput" class="form-control" type="text" placeholder="Username"></div>
-                                <button id="cslgListImportStartButton" class="btn btn-primary" type="button">Import</button>
+                                <div class="cslgFormRow">
+                                    <div class="cslgRowTitle">List status</div>
+                                    <div class="cslgCheckGroup">
+                                        <label class="cslgCheckbox"><input id="cslgListImportWatchingCheckbox" type="checkbox" checked> Watching</label>
+                                        <label class="cslgCheckbox"><input id="cslgListImportCompletedCheckbox" type="checkbox" checked> Completed</label>
+                                        <label class="cslgCheckbox"><input id="cslgListImportOnHoldCheckbox" type="checkbox" checked> On hold</label>
+                                        <label class="cslgCheckbox"><input id="cslgListImportDroppedCheckbox" type="checkbox" checked> Dropped</label>
+                                        <label class="cslgCheckbox"><input id="cslgListImportPlanningCheckbox" type="checkbox" checked> Planning</label>
+                                    </div>
+                                </div>
+                                <div id="cslgMalHint" class="cslgSettingsPanelRow">
+                                    MyAnimeList needs a client ID.
+                                    <button id="cslgImportInfoButton" class="cslgFlat" type="button">Open Info <i class="fa fa-arrow-right" aria-hidden="true"></i></button>
+                                </div>
                             </div>
-                            <div class="cslgCheckGroup">
-                                <label class="cslgCheckbox"><input id="cslgListImportWatchingCheckbox" type="checkbox" checked> Watching</label>
-                                <label class="cslgCheckbox"><input id="cslgListImportCompletedCheckbox" type="checkbox" checked> Completed</label>
-                                <label class="cslgCheckbox"><input id="cslgListImportOnHoldCheckbox" type="checkbox" checked> On hold</label>
-                                <label class="cslgCheckbox"><input id="cslgListImportDroppedCheckbox" type="checkbox" checked> Dropped</label>
-                                <label class="cslgCheckbox"><input id="cslgListImportPlanningCheckbox" type="checkbox" checked> Planning</label>
-                            </div>
-                            <h4 id="cslgListImportStatus" class="cslgStatus"></h4>
-                            <div id="cslgListImportActionContainer" class="cslgActions" style="display: none;">
-                                <button id="cslgListImportUseButton" class="btn btn-primary" type="button">Use as song list</button>
-                                <button id="cslgListImportMergeButton" class="btn btn-default" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Add to merged</button>
-                                <button id="cslgListImportDownloadButton" class="btn btn-default" type="button"><i class="fa fa-download" aria-hidden="true"></i> Download JSON</button>
+                            <div class="cslgSettingsPanel">
+                                <h4><i class="fa fa-fw fa-list-ul" aria-hidden="true"></i> Import results <small id="cslgImportAccount"></small></h4>
+                                <div class="cslgSettingsPanelRow">
+                                    <div>
+                                        <strong id="cslgListImportStatus">No list imported</strong>
+                                        <small id="cslgImportAnimeCount"></small>
+                                    </div>
+                                    <div id="cslgListImportActionContainer" class="cslgActions" style="display: none;">
+                                        <button id="cslgListImportUseButton" class="btn btn-primary btn-sm" type="button">Use as song list</button>
+                                        <button id="cslgListImportMergeButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-plus" aria-hidden="true"></i> Add to merged</button>
+                                        <button id="cslgListImportDownloadButton" class="btn btn-default btn-sm" type="button"><i class="fa fa-download" aria-hidden="true"></i> JSON</button>
+                                    </div>
+                                </div>
                             </div>
                         </div>
                         <div id="cslgInfoContainer" class="tabSection" data-tab="cslgInfo">
-                            <div class="cslgActionRow">
-                                <h4>AMQ Custom Song List Game <span class="cslgVersion">v${GM_info.script.version}</span></h4>
-                                <span>by kempanator</span>
-                                <div class="cslgActions cslgPush">
-                                    <a href="https://github.com/kempanator/amq-scripts/blob/main/amqCustomSongListGame.user.js" target="_blank"><i class="fa fa-github" aria-hidden="true"></i> GitHub</a>
-                                    <a href="https://github.com/kempanator/amq-scripts/raw/main/amqCustomSongListGame.user.js" target="_blank"><i class="fa fa-download" aria-hidden="true"></i> Install</a>
+                            <div class="cslgSettingsPanel cslgInfoIdentity">
+                                <i class="fa fa-music" aria-hidden="true"></i>
+                                <div>
+                                    <strong>Custom Song List Game</strong>
+                                    <small>By kempanator · v${GM_info.script.version}</small>
+                                </div>
+                                <div class="cslgInfoLinks">
+                                    <a href="https://github.com/kempanator/amq-scripts/blob/main/amqCustomSongListGame.user.js" target="_blank" rel="noopener"><i class="fa fa-github" aria-hidden="true"></i> GitHub</a>
+                                    <a href="https://github.com/kempanator/amq-scripts/raw/main/amqCustomSongListGame.user.js" target="_blank" rel="noopener"><i class="fa fa-download" aria-hidden="true"></i> Install</a>
                                 </div>
                             </div>
-                            <section class="cslgStack">
-                                <h4>Lobby checks</h4>
-                                <p>As host, clicking these will broadcast a CSL command. All players will reply automatically in chat.</p>
-                                <div class="cslgLobbyChecks">
-                                    <button id="cslgPromptAllVersionButton" class="btn btn-default" type="button">Version</button>
-                                    <span>CSL script version</span>
-                                    <button id="cslgPromptAllAutocompleteButton" class="btn btn-default" type="button">Autocomplete</button>
-                                    <span>AMQ’s list of anime titles</span>
-                                    <button id="cslgPromptAllMessagesButton" class="btn btn-default" type="button">Messages</button>
-                                    <span>See CSL command data in chat</span>
-                                </div>
-                                <div class="cslgCheckGroup"><label class="cslgCheckbox"><input id="cslgShowCslMessagesCheckbox" type="checkbox"> Show CSL messages in my chat</label></div>
-                            </section>
-                            <section class="cslgStack">
-                                <h4>Preferences</h4>
-                                <div class="cslgToolbar cslgPreferences">
-                                    <label class="cslgField"><span>MyAnimeList client ID for list imports</span><input id="cslgMalClientIdInput" class="form-control" type="text" placeholder="MAL client ID"></label>
-                                    <div class="cslgToolbar">
-                                        <label class="cslgField"><span>Lobby button position (CSS right offset)</span><input id="cslgLobbyButtonOffsetInput" class="form-control" type="text"></label>
-                                        <button id="cslgResetLobbyButtonOffsetButton" class="btn btn-default" type="button">Reset</button>
-                                        <button id="cslgSaveLobbyButtonOffsetButton" class="btn btn-default" type="button">Save</button>
+                            <div class="cslgSettingsColumns">
+                                <div class="cslgSettingsPanel">
+                                    <h4><i class="fa fa-fw fa-users" aria-hidden="true"></i> Lobby checks <small>Host only</small></h4>
+                                    <p>Choose a check. Everyone running CSL replies automatically in lobby chat.</p>
+                                    <div class="cslgSettingsPanelRow">
+                                        <div>Script version<small>Compare players’ CSL versions.</small></div>
+                                        <button id="cslgPromptAllVersionButton" class="btn btn-default btn-sm" type="button">Check</button>
+                                    </div>
+                                    <div class="cslgSettingsPanelRow">
+                                        <div>Autocomplete<small>Check who has loaded AMQ’s title list.</small></div>
+                                        <button id="cslgPromptAllAutocompleteButton" class="btn btn-default btn-sm" type="button">Check</button>
+                                    </div>
+                                    <div class="cslgSettingsPanelRow">
+                                        <div>Chat visibility<small>Find out who sees CSL commands.</small></div>
+                                        <button id="cslgPromptAllMessagesButton" class="btn btn-default btn-sm" type="button">Check</button>
                                     </div>
                                 </div>
-                            </section>
+                                <div class="cslgSettingsPanel">
+                                    <h4><i class="fa fa-fw fa-sliders" aria-hidden="true"></i> Preferences</h4>
+                                    <label class="cslgSettingsPanelRow">
+                                        Show CSL messages in my chat
+                                        <input id="cslgShowCslMessagesCheckbox" class="cslgSwitch" type="checkbox">
+                                    </label>
+                                    <label class="cslgInfoField">
+                                        <span>MyAnimeList client ID<small>Used for MAL list imports</small></span>
+                                        <input id="cslgMalClientIdInput" class="form-control input-sm" type="text" placeholder="MAL client ID" autocomplete="off">
+                                    </label>
+                                    <div class="cslgInfoField">
+                                        <label for="cslgLobbyButtonOffsetInput">Lobby button position<small>CSS right offset</small></label>
+                                        <div class="cslgActions">
+                                            <input id="cslgLobbyButtonOffsetInput" class="form-control input-sm" type="text" spellcheck="false">
+                                            <button id="cslgResetLobbyButtonOffsetButton" class="btn btn-default btn-sm" type="button">Reset</button>
+                                            <button id="cslgSaveLobbyButtonOffsetButton" class="btn btn-primary btn-sm" type="button">Save</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
                     </div>
                     <div class="modal-footer">
@@ -1624,17 +1698,66 @@ function bindWindowControls() {
     bindAnswerReplacementControls();
 }
 
+// Keep the stored order and the independently sortable rows of one playlist together
+class CslPlaylist {
+    songs = [];
+    view = this.songs;
+    sort = { column: null, ascending: true };
+
+    constructor(tab, selector) {
+        this.tab = tab;
+        this.selector = selector;
+    }
+
+    replace(songs, resetSort = false) {
+        this.songs = songs;
+        this.view = songs;
+        if (resetSort) this.sortBy(null);
+    }
+
+    sortBy(column) {
+        this.sort.ascending = column === null || column !== this.sort.column || !this.sort.ascending;
+        this.sort.column = column;
+    }
+
+    prepareView(language) {
+        if (!this.sort.column) return;
+        this.view = [...this.songs];
+        sortCslSongListView(this.view, language, this.sort);
+    }
+
+    // A manual move commits the visible order and clears this table's sort
+    move(from, target) {
+        this.view.splice(target, 0, this.view.splice(from, 1)[0]);
+        this.replace(this.view, true);
+    }
+
+    remove(index) {
+        const [song] = this.view.splice(index, 1);
+        if (this.view !== this.songs) this.songs.splice(this.songs.indexOf(song), 1);
+        return song;
+    }
+}
+
 // Own playlist mutations and refresh only the tables affected by each action
 class CslSongListEditor {
-    songs = [];
-    merged = [];
+    currentList = new CslPlaylist("cslgSongList", "#cslgSongListTable");
+    mergedList = new CslPlaylist("cslgMerge", "#cslgMergedSongListTable");
+    mergeButtons = new Map();
     imported = [];
-    view = [];
-    sort = { column: null, ascending: true };
+    importFileName = "";
     tab = "cslgSongList";
-    dirty = new Set(["cslgSongList", "cslgMerge"]);
+    dirty = new Set(["cslgSongList", "cslgMerge", "cslgAnswer"]);
     request = 0;
     importRunning = false;
+
+    get songs() {
+        return this.currentList.songs;
+    }
+
+    get merged() {
+        return this.mergedList.songs;
+    }
 
     cancelSearch() {
         this.search?.abort();
@@ -1644,54 +1767,66 @@ class CslSongListEditor {
 
     replaceSongs(songs, { resetSort = false, warning = "", normalized = false } = {}) {
         this.cancelSearch();
-        if (resetSort) changeTableSort(this.sort);
-        this.songs = normalized ? songs : mergeCslAnimeAnswers(songs);
-        this.view = [];
+        this.currentList.replace(normalized ? songs : mergeCslAnimeAnswers(songs), resetSort);
+        this.mergeButtons.clear();
         $("#cslgSongListWarning").text(warning);
         this.updateCounts();
         this.refresh("cslgSongList", "cslgAnswer");
     }
 
     merge(songs) {
-        this.setMerged(mergeCslSongs(this.merged, songs));
-    }
-
-    setMerged(songs) {
-        this.merged = songs;
+        this.mergedList.replace(mergeCslSongs(this.merged, songs));
+        for (const key of new Set(songs.map(cslAppearanceKey))) this.markMerged(key, true);
         this.updateCounts();
         this.refresh("cslgMerge");
     }
 
-    // Commit the displayed order only after a manual move, leaving ordinary sorting display-only
-    moveRow(row, target, merged) {
+    clearMerged() {
+        for (const song of this.merged) this.markMerged(cslAppearanceKey(song), false);
+        this.mergedList.replace([], true);
+        this.updateCounts();
+        this.refresh("cslgMerge");
+    }
+
+    // Update duplicate rows together without rebuilding the current table
+    markMerged(key, merged) {
+        for (const button of this.mergeButtons.get(key) ?? []) {
+            if (button.disabled === merged) continue;
+            button.disabled = merged;
+            button.title = merged ? "In merged list" : "Add to merged";
+            button.firstChild.className = merged ? "fa fa-check" : "fa fa-plus";
+        }
+    }
+
+    // Move just the affected row and leave the other playlist's sort intact
+    moveRow(row, target, playlist) {
         const from = row.sectionRowIndex;
         const body = row.parentNode;
-        const songs = merged ? this.merged : this.view;
-        if (target === from || target < 0 || target >= songs.length) return;
+        if (target === from || target < 0 || target >= playlist.view.length) return;
         closeCslMediaPopover();
         const other = body.rows[target];
-        songs.splice(target, 0, songs.splice(from, 1)[0]);
+        playlist.move(from, target);
         if (target < from) other.before(row);
         else other.after(row);
-        if (!merged) {
+        $(playlist.selector).find(".cslgSortCaret").remove();
+        if (playlist === this.currentList) {
             this.cancelSearch();
-            this.songs = [...this.view];
-            changeTableSort(this.sort);
-            $("#cslgSongListTable th .cslgSortCaret").remove();
             this.updateCounts();
         }
         renumberCslRows(body, Math.min(from, target), Math.max(from, target));
     }
 
     // Delete from the underlying playlist even when the current view is sorted
-    remove(row, merged) {
+    remove(row, playlist) {
         const index = row.sectionRowIndex;
         const body = row.parentNode;
-        if (merged) this.merged.splice(index, 1);
+        const song = playlist.remove(index);
+        if (playlist === this.mergedList) {
+            this.markMerged(cslAppearanceKey(song), false);
+        }
         else {
             this.cancelSearch();
-            const [song] = this.view.splice(index, 1);
-            this.songs.splice(this.songs.indexOf(song), 1);
+            this.mergeButtons.get(cslAppearanceKey(song)).delete(row.querySelector(".cslgMergeSongButton"));
             mergeCslAnimeAnswers(this.songs);
             this.refresh("cslgAnswer");
         }
@@ -1717,8 +1852,8 @@ class CslSongListEditor {
     refresh(...tabs) {
         for (const tab of tabs) this.dirty.add(tab);
         if (!this.dirty.has(this.tab) || !$("#cslgSettingsModal").is(":visible")) return;
-        if (this.tab === "cslgSongList") createSongListTable(false);
-        if (this.tab === "cslgMerge") createSongListTable(true);
+        if (this.tab === this.currentList.tab) createSongListTable(this.currentList);
+        if (this.tab === this.mergedList.tab) createSongListTable(this.mergedList);
         if (this.tab === "cslgAnswer") createAnswerTable();
         this.dirty.delete(this.tab);
     }
@@ -1741,16 +1876,17 @@ function transferMergedToCurrentSongList() {
 
 // Clear the merged playlist
 function clearMergedSongList() {
-    editor.setMerged([]);
+    editor.clearMerged();
 }
 
-// Download the merged playlist or explain why there is nothing to save
-function downloadMergedSongList() {
-    if (editor.merged.length) {
-        downloadJson(editor.merged, "merged.json");
+// Download either playlist in its stored order, independent of temporary table sorting
+function downloadCslPlaylist(merged) {
+    const songs = merged ? editor.merged : editor.songs;
+    if (songs.length) {
+        downloadJson(songs, merged ? "merged.json" : "song-list.json");
     }
     else {
-        messageDisplayer.displayMessage("No songs", "Add some songs to the merged song list");
+        messageDisplayer.displayMessage("No songs", merged ? "Add some songs to the merged song list" : "Load a song list first");
     }
 }
 
@@ -1785,9 +1921,7 @@ function bindSongSearchControls() {
             anisongdbDataSearch();
         }
     });
-    // Keep the filter panel and its disclosure icon in sync
-    $("#cslgAnisongdbToggleFiltersButton").on("click", function () {
-        $(this).find("i").toggleClass("fa-caret-down fa-caret-up");
+    $("#cslgAnisongdbToggleFiltersButton").on("click", () => {
         $("#cslgAnisongdbFilterOptions").stop(true, true).slideToggle(150);
     });
 }
@@ -1799,6 +1933,9 @@ function bindSongListToolbarControls() {
         const id = $("#cslgPreviousGameSelect").val();
         const found = Object.values(songHistoryWindow.tabs[2].gameMap).find(game => game.quizId === id);
         if (found) handleData(found.songTable.rows);
+    });
+    $("#cslgFilterListMatchCaseCheckbox").on("change", function () {
+        this.title = this.checked ? "Case sensitive (on)" : "Case sensitive (off)";
     });
     $("#cslgFilterListApplyButton").on("click", () => {
         filterSongList();
@@ -1818,9 +1955,6 @@ function bindQuizSettingsControls() {
     $("#cslgSongOrderSelect").on("change", function () {
         songOrderType = this.value;
     });
-    $("#cslgHostOverrideSelect").on("change", function () {
-        fileHostOverride = parseInt(this.value);
-    });
     // Show starting lives only when lives scoring is selected
     $("#cslgQuizScoringSelect").on("change", function () {
         $("#cslgQuizStartingLivesLabel").toggle(Number(this.value) === quiz.SCORE_TYPE_IDS.LIVES);
@@ -1832,19 +1966,18 @@ function bindQuizSettingsControls() {
 
 // Update only the row numbers affected by a move or deletion
 function renumberCslRows(body, first, last) {
-    for (let i = first; i <= last; i++) body.rows[i].cells[0].lastChild.textContent = i + 1;
+    for (let i = first; i <= last; i++) body.rows[i].cells[0].firstElementChild.textContent = i + 1;
 }
 
 // Capture the pointer on the table so moving past the scroll area still finishes the drag
-function bindCslRowDrag(selector, merged) {
-    const table = document.querySelector(selector);
-    const scroll = table.parentElement;
+function bindCslRowDrag(table, playlist) {
+    const body = table.tBodies[0];
     table.addEventListener("pointerdown", event => {
         const handle = event.target.closest(".cslgGrip");
         if (!handle || !event.isPrimary || event.button !== 0) return;
         event.preventDefault();
+        handle.focus({ preventScroll: true });
         const row = handle.closest("tr");
-        const body = row.parentNode;
         const pointer = event.pointerId;
         let y = event.clientY;
         let target = row;
@@ -1857,21 +1990,22 @@ function bindCslRowDrag(selector, merged) {
             cancelAnimationFrame(frame);
             clearTarget();
             row.classList.remove("cslgDragging");
-            scroll.classList.remove("cslgReordering");
+            body.classList.remove("cslgReordering");
             if (table.hasPointerCapture(pointer)) table.releasePointerCapture(pointer);
             if (commit && row.parentNode === body && target.parentNode === body) {
-                editor.moveRow(row, target.sectionRowIndex, merged);
+                editor.moveRow(row, target.sectionRowIndex, playlist);
+                handle.focus({ preventScroll: true });
             }
         };
         const update = (release = false) => {
-            if (row.parentNode !== body || !scroll.clientHeight) return finish(false);
-            if (!scroll.classList.contains("cslgReordering")) {
+            if (row.parentNode !== body || !body.clientHeight) return finish(false);
+            if (!body.classList.contains("cslgReordering")) {
                 if (Math.abs(y - event.clientY) < 4) return;
                 row.classList.add("cslgDragging");
-                scroll.classList.add("cslgReordering");
+                body.classList.add("cslgReordering");
             }
-            const bounds = scroll.getBoundingClientRect();
-            const top = Math.max(0, bounds.top, table.tHead.getBoundingClientRect().bottom);
+            const bounds = body.getBoundingClientRect();
+            const top = Math.max(0, bounds.top);
             const bottom = Math.min(window.innerHeight, bounds.bottom);
             const point = Math.max(top + 1, Math.min(bottom - 2, y));
             const hit = document.elementFromPoint(bounds.left + bounds.width / 2, point)?.closest("tr");
@@ -1884,9 +2018,9 @@ function bindCslRowDrag(selector, merged) {
             const delta = y < top + 24 ? y - top - 24 : Math.max(0, y - bottom + 24);
             frame = null;
             if (delta) {
-                const previous = scroll.scrollTop;
-                scroll.scrollTop += Math.max(-18, Math.min(18, delta / 2));
-                if (previous !== scroll.scrollTop) frame = requestAnimationFrame(() => update());
+                const previous = body.scrollTop;
+                body.scrollTop += Math.max(-18, Math.min(18, delta / 2));
+                if (previous !== body.scrollTop) frame = requestAnimationFrame(() => update());
             }
         };
         table.setPointerCapture(pointer);
@@ -1919,12 +2053,14 @@ function bindCslRowDrag(selector, merged) {
         }, options);
     });
     table.addEventListener("keydown", event => {
-        if (!event.target.closest(".cslgGrip") || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+        const handle = event.target.closest(".cslgGrip");
+        if (!handle || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
         event.preventDefault();
         event.stopPropagation();
-        const row = event.target.closest("tr");
-        editor.moveRow(row, row.sectionRowIndex + (event.key === "ArrowUp" ? -1 : 1), merged);
-        event.target.focus();
+        const row = handle.closest("tr");
+        editor.moveRow(row, row.sectionRowIndex + (event.key === "ArrowUp" ? -1 : 1), playlist);
+        handle.focus({ preventScroll: true });
+        row.scrollIntoView({ block: "nearest" });
     });
 }
 
@@ -1941,12 +2077,23 @@ function bindMergedSongListControls() {
         clearMergedSongList();
     });
     $("#cslgMergeDownloadButton").on("click", () => {
-        downloadMergedSongList();
+        downloadCslPlaylist(true);
     });
+}
+
+// Point users to Info only when the selected provider still needs a client ID
+function updateCslMalHint() {
+    $("#cslgMalHint").toggle($("#cslgListImportSourceSelect").val() === "myanimelist" && !malClientId);
 }
 
 // Connect anime-list imports to the editor and JSON downloads
 function bindAnimeListImportControls() {
+    $("#cslgListImportSourceSelect").on("change", updateCslMalHint);
+    updateCslMalHint();
+    $("#cslgImportInfoButton").on("click", () => {
+        switchTab("cslgInfo");
+        $("#cslgMalClientIdInput").trigger("focus");
+    });
     $("#cslgListImportUsernameInput").on("keypress", (event) => {
         if (event.key === "Enter") {
             startImport();
@@ -1975,39 +2122,40 @@ function bindAnimeListImportControls() {
     });
     $("#cslgListImportDownloadButton").on("click", () => {
         if (!editor.imported.length) return;
-        const listType = $("#cslgListImportSourceSelect").val();
-        const username = $("#cslgListImportUsernameInput").val().trim();
-        const date = new Date();
-        const year = String(date.getFullYear());
-        const month = String(date.getMonth() + 1).padStart(2, 0);
-        const day = String(date.getDate()).padStart(2, 0);
-        const fileName = `${username} ${listType} ${year}-${month}-${day} song list.json`;
-        downloadJson(editor.imported, fileName);
+        downloadJson(editor.imported, editor.importFileName);
     });
 }
 
-// Bind shared row actions while keeping sorting exclusive to the current song list
-function bindSongListTableControls() {
-    bindCslRowDrag("#cslgSongListTable", false);
-    bindCslRowDrag("#cslgMergedSongListTable", true);
-    $(".cslgPlaylistTable")
+// Resolve every row action against the same view that rendered the table
+function bindCslPlaylistControls(playlist) {
+    const table = document.querySelector(playlist.selector);
+    bindCslRowDrag(table, playlist);
+    $(table)
         .on("click", "button[data-sort]", function (event) {
             const sort = this.dataset.sort;
-            changeTableSort(editor.sort, sort);
-            editor.refresh("cslgSongList");
-            event.delegateTarget.querySelector(`button[data-sort="${sort}"]`).focus({ preventScroll: true });
+            playlist.sortBy(sort);
+            editor.refresh(playlist.tab);
+            // Restore keyboard focus only when the sort was activated without a pointer.
+            if (event.detail === 0) {
+                table.querySelector(`button[data-sort="${sort}"]`).focus({ preventScroll: true });
+            }
         })
         .on("click", ".cslgMergeSongButton", function () {
-            editor.merge([editor.view[this.closest("tr").sectionRowIndex]]);
+            editor.merge([playlist.view[this.closest("tr").sectionRowIndex]]);
         })
-        .on("click", ".cslgSongLinksButton", function (event) {
-            const list = event.delegateTarget.id === "cslgMergedSongListTable" ? editor.merged : editor.view;
-            toggleCslMediaPopover(this, list[this.closest("tr").sectionRowIndex]);
+        .on("click", ".cslgSongLinksButton", function () {
+            toggleCslMediaPopover(this, playlist.view[this.closest("tr").sectionRowIndex]);
         })
-        .on("click", ".cslgRemoveSongButton", function (event) {
+        .on("click", ".cslgRemoveSongButton", function () {
             closeCslMediaPopover();
-            editor.remove(this.closest("tr"), event.delegateTarget.id === "cslgMergedSongListTable");
+            editor.remove(this.closest("tr"), playlist);
         });
+}
+
+// Connect both playlists and dismiss the shared media popover
+function bindSongListTableControls() {
+    bindCslPlaylistControls(editor.currentList);
+    bindCslPlaylistControls(editor.mergedList);
     $(document).on("click", event => {
         if (!cslMediaPopoverButton || cslMediaPopoverButton.contains(event.target) || event.target.closest(".cslgMediaPopover")) return;
         closeCslMediaPopover();
@@ -2036,7 +2184,9 @@ function bindAnswerReplacementControls() {
         editor.refresh("cslgAnswer");
     });
     $("#cslgAnswerTable").on("click", "tbody tr", function () {
-        const $row = $(this).closest("tr");
+        const $row = $(this);
+        $row.siblings(".cslgSelected").removeClass("cslgSelected");
+        $row.addClass("cslgSelected");
         const oldName = $row.find("td.oldName").text();
         const newName = $row.find("td.newName").text();
         $("#cslgOldAnswerInput").val(oldName);
@@ -2053,12 +2203,11 @@ function initializeSettingsControls() {
             "Load File": "#cslgFileUploadRow",
             "Previous Game": "#cslgPreviousGameRow",
             "Filter List": "#cslgFilterListRow"
-        }
+        };
         $(Object.values(idMap).join(",")).hide();
         $(idMap[val]).show();
         if (val !== "Anisongdb") {
             $("#cslgAnisongdbFilterOptions").stop(true, true).hide();
-            $("#cslgAnisongdbToggleFiltersButton i").removeClass("fa-caret-up").addClass("fa-caret-down");
         }
         if (val === "Load File") $("#cslgAnisongdbQueryInput").val("");
         if (val === "Previous Game") loadPreviousGameOptions();
@@ -2075,9 +2224,7 @@ function initializeSettingsControls() {
     $("#cslgQuizExtraGuessTimeInput").val("0");
     $("#cslgQuizSampleRangeInput").val("0-100");
     $("#cslgQuizDifficultyRangeInput").val("0-100");
-    $("#cslgFileUploadRow").hide();
-    $("#cslgPreviousGameRow").hide();
-    $("#cslgFilterListRow").hide();
+    $("#cslgSongListModeSelect").trigger("change");
     $("#cslgLobbyButtonOffsetInput").val(CSLButtonCSS);
     $("#cslgResetLobbyButtonOffsetButton").on("click", () => {
         CSLButtonCSS = "calc(25% - 250px)";
@@ -2108,14 +2255,28 @@ function initializeSettingsControls() {
         cslController.promptLobby(CSL_LOBBY_COMMAND.MESSAGES);
     });
     $("#cslgMalClientIdInput").val(malClientId).on("change", function () {
-        malClientId = this.value;
+        malClientId = this.value.trim();
+        updateCslMalHint();
         saveSettings();
     });
 }
 
 // Render bindings and dispatch the configured keyboard actions
 function setupHotkeys() {
-    hotkeyController.renderTable(document.querySelector("#cslgHotkeyTable tbody"));
+    hotkeyController.renderTable(document.createElement("tbody"));
+    const groups = {
+        cslgQuizHotkeys: ["cslgWindow", "start", "stop"],
+        cslgListHotkeys: ["clearSongList", "downloadSongList"],
+        cslgMergeHotkeys: ["mergeAll", "transferMerged", "clearMerged", "downloadMerged"]
+    };
+    for (const [id, actions] of Object.entries(groups)) {
+        const body = document.getElementById(id);
+        for (const action of actions) {
+            const { button, clear } = hotkeyController.editors.get(action);
+            button.before(clear);
+            body.append(button.closest("tr"));
+        }
+    }
     hotkeyController.start();
 }
 
@@ -2261,10 +2422,17 @@ function matchingCslQuizSongs([low, high]) {
     const other = $("#cslgSettingsOtherCheckbox").prop("checked");
     const dub = $("#cslgSettingsDubCheckbox").prop("checked");
     const rebroadcast = $("#cslgSettingsRebroadcastCheckbox").prop("checked");
+    const performances = {
+        standard: $("#cslgSettingsStandardCheckbox").prop("checked"),
+        character: $("#cslgSettingsCharacterCheckbox").prop("checked"),
+        chanting: $("#cslgSettingsChantingCheckbox").prop("checked"),
+        instrumental: $("#cslgSettingsInstrumentalCheckbox").prop("checked")
+    };
     const correctGuesses = $("#cslgSettingsCorrectGuessCheckbox").prop("checked");
     const incorrectGuesses = $("#cslgSettingsIncorrectGuessCheckbox").prop("checked");
     return editor.songs.filter(song => songTypeFilter(song, ops, eds, ins)
         && animeTypeFilter(song, tv, movie, ova, ona, special, other)
+        && performanceTypeFilter(song, performances)
         && difficultyFilter(song, low, high)
         && guessTypeFilter(song, correctGuesses, incorrectGuesses)
         && broadcastTypeFilter(song, dub, rebroadcast));
@@ -2328,6 +2496,16 @@ function animeTypeFilter(song, tv, movie, ova, ona, special, other) {
         case "ona": return ona;
         case "special": return special;
         default: return other;
+    }
+}
+
+// Match AnisongDB search by including other and missing categories with Standard
+function performanceTypeFilter(song, allowed) {
+    switch (song.songCategory.toLowerCase()) {
+        case "character": return allowed.character;
+        case "chanting": return allowed.chanting;
+        case "instrumental": return allowed.instrumental;
+        default: return allowed.standard;
     }
 }
 
@@ -2416,7 +2594,8 @@ function anisongdbDataSearch() {
         standard: $("#cslgAnisongdbStandardCheckbox").prop("checked"),
         character: $("#cslgAnisongdbCharacterCheckbox").prop("checked"),
         chanting: $("#cslgAnisongdbChantingCheckbox").prop("checked"),
-        instrumental: $("#cslgAnisongdbInstrumentalCheckbox").prop("checked")
+        instrumental: $("#cslgAnisongdbInstrumentalCheckbox").prop("checked"),
+        animeTypes: $("#cslgAnisongdbAnimeTypes input:checked").map((_, input) => input.value).get()
     };
     if (query && !isNaN(options.maxOtherPeople) && !isNaN(options.minGroupMembers)) {
         getAnisongdbData(mode, query, options);
@@ -2449,6 +2628,7 @@ async function getAnisongdbData(mode, query, options) {
 
 // Convert the editor's filter controls to the AnisongDB payload
 function buildAnisongdbFilters(options) {
+    if (!options.animeTypes.length) throw new Error("Select at least one anime type.");
     const songTypes = [];
     const broadcasts = [];
     const songCategories = [];
@@ -2462,7 +2642,7 @@ function buildAnisongdbFilters(options) {
     if (options.character) songCategories.push("character");
     if (options.chanting) songCategories.push("chanting");
     if (options.instrumental) songCategories.push("instrumental");
-    return { song_types: songTypes, broadcasts, song_categories: songCategories };
+    return { song_types: songTypes, broadcasts, song_categories: songCategories, anime_types: options.animeTypes };
 }
 
 // Keep search routes and query fields consistent across both search interfaces
@@ -2580,10 +2760,7 @@ function handleData(data) {
 // Song tables and editor filtering
 
 // Sort only the display copy so playback continues using the stored list order
-function sortCslSongListView(view, language) {
-    const { column, ascending } = editor.sort;
-    if (!column) return;
-
+function sortCslSongListView(view, language, { column, ascending }) {
     if (column === "vintage") {
         const vintages = new Map(view.map(song => [song, parseAnimeVintage(song.animeVintage)]));
         view.sort((first, second) => {
@@ -2624,35 +2801,35 @@ function cslTableActions(...icons) {
     return cell;
 }
 
-// Keep the drag handle inside the number column on both tables
+// Make the grip and row number a single target for dragging and keyboard moves
 function addCslRowNumber(row, index) {
     const cell = cslTableCell(row, "number");
     const grip = document.createElement("button");
     grip.type = "button";
-    grip.className = "btn btn-link btn-xs cslgGrip";
-    grip.title = "Drag to reorder or use the up and down arrow keys";
-    grip.innerHTML = `<i class="fa fa-bars" aria-hidden="true"></i>`;
-    cell.append(grip, document.createTextNode(index + 1));
+    grip.className = "cslgFlat cslgGrip";
+    grip.title = "Drag to reorder or click and use the up and down arrow keys";
+    grip.textContent = index + 1;
+    cell.append(grip);
 }
 
 // Render a sort control and indicate the current sort direction
-function createCslSortButton(label, sort) {
+function createCslSortButton(label, column, sort) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "btn btn-link cslgSortButton";
-    button.dataset.sort = sort;
+    button.className = "cslgFlat cslgSortButton";
+    button.dataset.sort = column;
     button.textContent = label;
-    if (editor.sort.column === sort) {
+    if (sort.column === column) {
         const caret = document.createElement("i");
-        caret.className = "fa cslgSortCaret " + (editor.sort.ascending ? "fa-caret-up" : "fa-caret-down");
+        caret.className = "fa cslgSortCaret " + (sort.ascending ? "fa-caret-up" : "fa-caret-down");
         caret.setAttribute("aria-hidden", "true");
         button.append(caret);
     }
     return button;
 }
 
-// Group metadata headings by cell and keep the merged list in playback order
-function createCslPlaylistHeader(merged) {
+// Group the sortable labels by cell and mark the active column for this playlist
+function createCslPlaylistHeader(sort) {
     const columns = [
         ["number", "#"],
         ["song", "Song", "songName", [["Artist", "artist"]]],
@@ -2661,22 +2838,15 @@ function createCslPlaylistHeader(merged) {
         ["action", ""]
     ];
     const header = document.createElement("tr");
-    for (const [className, label, sort, details] of columns) {
+    for (const [className, label, column, details = []] of columns) {
         const cell = document.createElement("th");
         cell.scope = "col";
         cell.className = className;
-        cell.append(sort && !merged ? createCslSortButton(label, sort) : label);
-        if (details) {
-            const detail = document.createElement("div");
-            detail.className = "cslgTableDetail cslgSortDetails";
-            for (const [name, key] of details) {
-                if (merged) {
-                    const text = document.createElement("span");
-                    text.textContent = name;
-                    detail.append(text);
-                }
-                else detail.append(createCslSortButton(name, key));
-            }
+        cell.append(column ? createCslSortButton(label, column, sort) : label);
+        for (const [name, key] of details) {
+            const detail = document.createElement("span");
+            detail.className = "cslgTableDetail";
+            detail.append(createCslSortButton(name, key, sort));
             cell.append(detail);
         }
         header.append(cell);
@@ -2698,7 +2868,7 @@ function createCslPlaylistActions(merged) {
     for (const [iconName, title, className] of buttons) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = "btn btn-link btn-xs " + className;
+        button.className = "cslgFlat " + className;
         button.title = title;
         const icon = document.createElement("i");
         icon.className = "fa fa-" + iconName;
@@ -2719,18 +2889,16 @@ function appendCslTableDetail(cell, text) {
     cell.append(detail);
 }
 
-// Use the same combined view for both playlists and keep a sorted display copy only for the current list
-function createSongListTable(merged) {
+// Render either playlist in its current display order
+function createSongListTable(playlist) {
     closeCslMediaPopover();
     const language = options.useRomajiNames ? "animeRomajiName" : "animeEnglishName";
-    if (!merged) {
-        editor.view = [...editor.songs];
-        sortCslSongListView(editor.view, language);
-    }
-    const songs = merged ? editor.merged : editor.view;
+    const merged = playlist === editor.mergedList;
+    if (!merged) editor.mergeButtons.clear();
+    playlist.prepareView(language);
     const actions = createCslPlaylistActions(merged);
     const rows = document.createDocumentFragment();
-    songs.forEach((song, index) => {
+    playlist.view.forEach((song, index) => {
         const row = document.createElement("tr");
         addCslRowNumber(row, index);
         appendCslTableDetail(cslTableCell(row, "song", song.songName), song.songArtist);
@@ -2738,11 +2906,20 @@ function createSongListTable(merged) {
         const animeDetail = [songType, song.animeVintage].filter(Boolean).join(" · ");
         appendCslTableDetail(cslTableCell(row, "anime", song[language]), animeDetail);
         cslTableCell(row, "difficulty", Number.isFinite(song.songDifficulty) ? Math.floor(song.songDifficulty) : "");
-        row.append(actions.cloneNode(true));
+        const controls = actions.cloneNode(true);
+        if (!merged) {
+            const key = cslAppearanceKey(song);
+            if (!editor.mergeButtons.has(key)) editor.mergeButtons.set(key, new Set());
+            editor.mergeButtons.get(key).add(controls.querySelector(".cslgMergeSongButton"));
+        }
+        row.append(controls);
         rows.append(row);
     });
-    const table = document.querySelector(merged ? "#cslgMergedSongListTable" : "#cslgSongListTable");
-    table.tHead.replaceChildren(createCslPlaylistHeader(merged));
+    if (!merged) {
+        for (const song of editor.merged) editor.markMerged(cslAppearanceKey(song), true);
+    }
+    const table = document.querySelector(playlist.selector);
+    table.tHead.replaceChildren(createCslPlaylistHeader(playlist.sort));
     table.tBodies[0].replaceChildren(rows);
 }
 
@@ -2750,7 +2927,7 @@ function createSongListTable(merged) {
 function createAnswerTable() {
     const body = document.querySelector("#cslgAnswerTable tbody");
     body.replaceChildren();
-    $("#cslgAnswerProgress").hide();
+    $("#cslgAnswerProgress, #cslgAnswerResults").hide();
     if (editor.songs.length === 0) {
         $("#cslgAnswerStatus").text("No list loaded");
         return;
@@ -2775,8 +2952,12 @@ function createAnswerTable() {
     missingAnimeList.sort((a, b) => Number(resolved(a)) - Number(resolved(b)) || a.localeCompare(b));
     const total = missingAnimeList.length;
     const fixed = missingAnimeList.filter(resolved).length;
-    $("#cslgAnswerStatus").text(total ? (total - fixed) + " of " + total + " unresolved" : "All titles found in AMQ");
-    if (total) $("#cslgAnswerProgress").show().find(".progress-bar").css("width", fixed / total * 100 + "%");
+    $("#cslgAnswerStatus").text(total ? fixed + " of " + total + " matched" : "All titles found in AMQ");
+    if (!total) return;
+    $("#cslgAnswerProgress").show().find(".progress-bar").css("width", fixed / total * 100 + "%");
+    $("#cslgAnswerReview").text(total === fixed ? "All matched" : (total - fixed) + " to review").toggleClass("cslgWarning", fixed < total);
+    $("#cslgAnswerResults").show();
+    const selected = $("#cslgOldAnswerInput").val();
     const rows = document.createDocumentFragment();
     const edit = cslTableActions("pencil");
     edit.className = "edit";
@@ -2784,7 +2965,8 @@ function createAnswerTable() {
         const row = document.createElement("tr");
         cslTableCell(row, "oldName", anime);
         cslTableCell(row, "newName", replacedAnswers[anime]);
-        if (resolved(anime)) row.classList.add("cslgResolved");
+        row.classList.add(resolved(anime) ? "cslgResolved" : "cslgWarning");
+        if (anime === selected) row.classList.add("cslgSelected");
         row.append(edit.cloneNode(true));
         rows.append(row);
     }
@@ -2834,16 +3016,6 @@ function closeCslMediaPopover() {
     cslMediaPopoverButton = undefined;
     $(button).popover("destroy");
     button.title = button.dataset.originalTitle;
-}
-
-// Select a column, toggle its direction, or reset the sort
-function changeTableSort(sort, column = null) {
-    if (column === null || sort.column !== column) {
-        sort.column = column;
-        sort.ascending = true;
-        return;
-    }
-    sort.ascending = !sort.ascending;
 }
 
 // Compare populated values in either direction and keep missing values last
@@ -3023,20 +3195,11 @@ function createAmqVintage(value) {
     };
 }
 
-// Override only AMQ media hosts, preserving external URLs and full media paths
+// Resolve bare filenames through AMQ and preserve full media URLs
 function resolveCslMediaUrl(url) {
     url = cslMedia(url);
-    if (!url) return "";
-    const host = hostDict[fileHostOverride];
     if (/^[\w-]+\.[\w]{3,4}$/.test(url)) {
-        return host ? `https://${host}/${url}` : videoResolver.formatUrl(url, false);
-    }
-    if (host) {
-        const parsed = new URL(url);
-        if (parsed.hostname === "animemusicquiz.com" || parsed.hostname.endsWith(".animemusicquiz.com")) {
-            parsed.hostname = host;
-            return parsed.href;
-        }
+        return videoResolver.formatUrl(url, false);
     }
     return url;
 }
@@ -3217,15 +3380,23 @@ async function startImport() {
     if (editor.importRunning) return;
     const source = $("#cslgListImportSourceSelect").val();
     const username = $("#cslgListImportUsernameInput").val().trim();
+    editor.imported = [];
+    $("#cslgListImportActionContainer").hide();
+    $("#cslgImportAccount, #cslgImportAnimeCount").empty();
     if (!username) return $("#cslgListImportStatus").text("Input a username");
     if (source === "myanimelist" && !malClientId) return $("#cslgListImportStatus").text("Enter your MAL client ID in the Info tab");
     editor.importRunning = true;
-    $("#cslgListImportStartButton").addClass("disabled");
-    $("#cslgListImportActionContainer").hide();
+    $("#cslgListImportStartButton").prop("disabled", true);
+    $("#cslgImportAccount").text($("#cslgListImportSourceSelect option:selected").text() + " · " + username);
     try {
         const ids = source === "myanimelist" ? await getMalIdsFromMyanimelist(username) : await getMalIdsFromAnilist(username);
         editor.imported = await getSongListFromMalIds(ids);
-        $("#cslgListImportStatus").text(`${username} · ${ids.length} anime · ${editor.imported.length} songs`);
+        const count = editor.imported.length;
+        $("#cslgListImportStatus").text(count + (count === 1 ? " song" : " songs"));
+        $("#cslgImportAnimeCount").text("From " + new Set(ids).size + " anime");
+        const date = new Date();
+        const day = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
+        editor.importFileName = `${username} ${source} ${day} song list.json`;
         if (editor.imported.length) $("#cslgListImportActionContainer").show();
     }
     catch (error) {
@@ -3233,7 +3404,7 @@ async function startImport() {
         console.error("CSL import failed", error);
     }
     finally {
-        $("#cslgListImportStartButton").removeClass("disabled");
+        $("#cslgListImportStartButton").prop("disabled", false);
         editor.importRunning = false;
     }
 }
@@ -3315,6 +3486,10 @@ function saveSettings() {
 // Apply styles
 function applyStyles() {
     let css = /*css*/ `
+        :where(#cslgSettingsModal, #cslgSettingsModal *) {
+            scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent;
+            scrollbar-width: thin;
+        }
         #cslgSettingsModal .tabContainer {
             display: flex;
             flex-wrap: wrap;
@@ -3359,79 +3534,212 @@ function applyStyles() {
             margin-right: 16px;
         }
         #cslgSettingsModal .modal-body, #cslgSettingsModal .modal-footer {
-            padding: 12px 16px;
+            padding: 12px;
         }
         #cslgSettingsModal .modal-body {
+            --cslgDivider: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+            color: var(--textColor, #e6e6e6);
             overflow-y: auto;
         }
-        #cslgSettingsModal :is(.tabSection, .cslgStack) {
+        #cslgSettingsModal .tabSection, .cslgSettingsStack, .cslgSettingsColumns {
             display: grid;
-            grid-template-columns: minmax(0, 1fr);
-        }
-        #cslgSettingsModal .tabSection {
+            grid-auto-columns: minmax(0, 1fr);
             gap: 12px;
         }
-        #cslgSettingsModal .cslgStack {
-            gap: 6px;
+        .cslgSettingsColumns {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+            align-items: start;
         }
-        #cslgMergeContainer > .cslgStack {
+        .cslgSettingsPanel {
+            --cslgPanelHeader: var(--primaryColor, #1b1b1b);
+            --cslgPanelBackground: color-mix(in srgb, var(--primaryColor), var(--secondaryColor));
+            min-width: 0;
+            overflow: hidden;
+            background: var(--cslgPanelBackground, #333333);
+            border-radius: 4px;
+        }
+        .cslgSettingsPanel > h4 {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
             gap: 8px;
-        }
-        #cslgSettingsModal :is(.tabSection, .cslgStack) > :is(h4, p, .progress) {
             margin: 0;
+            padding: 9px 10px;
+            background: var(--cslgPanelHeader);
+            font-size: 14px;
+            font-weight: 600;
+        }
+        .cslgSettingsPanel > h4 > i {
+            opacity: 0.8;
         }
         #cslgInfoTab {
             width: 45px;
             margin-left: auto;
             margin-right: -7px;
         }
-        #cslgInfoContainer .cslgVersion {
-            font-size: 14px;
-            opacity: .8;
-        }
-        #cslgInfoContainer .cslgActionRow .cslgActions {
-            column-gap: 16px;
-        }
-        #cslgInfoContainer .cslgPreferences {
-            justify-content: space-between;
-        }
-        #cslgInfoContainer .cslgLobbyChecks {
-            display: grid;
-            grid-template-columns: max-content minmax(0, 1fr);
+        .cslgInfoIdentity, .cslgInfoLinks, .cslgSettingsPanelRow {
+            display: flex;
             align-items: center;
-            gap: 6px 16px;
+            gap: 8px;
         }
-        #cslgInfoContainer .cslgField {
-            flex: none;
-            max-width: 100%;
+        .cslgInfoIdentity {
+            flex-wrap: wrap;
+            gap: 12px;
+            padding: 14px;
+        }
+        .cslgInfoIdentity > i {
+            padding: 10px;
+            border-radius: 4px;
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            color: var(--accentColorContrast, #80c7ff);
+            font-size: 22px;
+        }
+        .cslgInfoIdentity strong {
+            font-size: 18px;
+            font-weight: 500;
+        }
+        .cslgInfoLinks {
+            margin-left: auto;
+            gap: 14px;
+        }
+        .cslgSettingsPanel > h4 small {
+            margin-left: auto;
+            line-height: 1.3;
+            overflow-wrap: anywhere;
+        }
+        .cslgSettingsPanel small, .cslgSettingsPanel p {
+            display: block;
+            font-size: 12px;
+            color: color-mix(in srgb, currentColor 82%, transparent);
+        }
+        .cslgSettingsPanel p {
+            margin: 0;
+            padding: 12px;
+            font-size: 13px;
+        }
+        .cslgSettingsPanel label {
+            margin: 0;
+            font-weight: normal;
+        }
+        .cslgSettingsPanelRow, .cslgInfoField {
+            padding: 12px;
+            border-top: var(--cslgDivider);
+        }
+        .cslgSettingsPanelRow {
+            justify-content: space-between;
+            flex-wrap: wrap;
+        }
+        .cslgSettingsPanelRow:hover {
+            background: color-mix(in srgb, currentColor 4%, transparent);
+        }
+        label.cslgSettingsPanelRow, #cslgSettingsModal .cslgSwitch {
+            cursor: pointer;
+        }
+        #cslgSettingsModal .cslgSwitch {
+            appearance: none;
+            flex: 0 0 35px;
+            height: 19px;
+            margin: 0;
+            padding: 3px;
+            border: 0;
+            border-radius: 12px;
+            background: #686b6f;
+        }
+        #cslgSettingsModal .cslgSwitch::before {
+            content: "";
+            display: block;
+            width: 13px;
+            height: 13px;
+            border-radius: 50%;
+            background: white;
+        }
+        #cslgSettingsModal .cslgSwitch:checked {
+            background: var(--accentColor, #337ab7);
+        }
+        #cslgSettingsModal .cslgSwitch:checked::before {
+            margin-left: auto;
+        }
+        #cslgSettingsModal .cslgSwitch:is(:hover, :focus-visible) {
+            outline: 2px solid var(--accentColorContrast, #80c7ff);
+        }
+        .cslgInfoField {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            gap: 8px;
+        }
+        .cslgSettingsPanel .form-control, #cslgHotkeyContainer .hk-input {
+            background: rgba(0, 0, 0, 0.24);
+            color: inherit;
+            border-color: var(--secondaryColor, #666);
+        }
+        .cslgSettingsPanel option {
+            background: var(--primaryColor, #303030);
+            color: var(--textColor, #e6e6e6);
         }
         #cslgMalClientIdInput {
-            width: 340px;
-            max-width: 100%;
+            max-width: 250px;
         }
         #cslgLobbyButtonOffsetInput {
-            width: 220px;
-            max-width: 100%;
-        }
-        #cslgSettingsModal .cslgToolbar {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: flex-end;
-            gap: 6px 12px;
+            flex: 1 1 140px;
             min-width: 0;
         }
-        #cslgSettingsModal :is(.cslgActions, .cslgActionRow, .cslgCheckGroup, .modal-footer) {
+        @media (max-width: 360px) {
+            .cslgInfoIdentity strong {
+                font-size: 16px;
+            }
+            #cslgLobbyButtonOffsetInput {
+                flex-basis: 100%;
+            }
+        }
+        .cslgToolbar, .cslgActions, .cslgCheckGroup, #cslgSettingsModal .modal-footer {
             display: flex;
             flex-wrap: wrap;
             align-items: center;
-            gap: 6px 8px;
+            gap: 8px;
             min-width: 0;
         }
-        #cslgSettingsModal .cslgCheckGroup {
+        .cslgToolbar, #cslgMergeActions .cslgActions {
+            padding: 10px 12px;
+        }
+        #cslgMergeActions .cslgActions + .cslgActions {
+            border-top: var(--cslgDivider);
+        }
+        .cslgToolbar > .form-control {
+            flex: 1 1 130px;
+            min-width: 0;
+        }
+        #cslgListImportSourceSelect {
+            flex: none;
+            width: auto;
+        }
+        .cslgCheckGroup {
             column-gap: 16px;
         }
-        #cslgSettingsModal .cslgActionRow h4 {
-            margin: 0;
+        .cslgFlat, #cslgHotkeyContainer .hk-clear {
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+        }
+        .cslgSettingsPanel > h4 .cslgFlat, #cslgImportInfoButton, #cslgAnisongdbToggleFiltersButton {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 2px 4px;
+            font-size: 13px;
+            font-weight: 400;
+        }
+        .cslgFlat:disabled {
+            opacity: .45;
+            cursor: default;
+        }
+        .cslgFlat:enabled:is(:hover, :focus-visible), #cslgSongListModeSelect:is(:hover, :focus-visible) {
+            color: var(--accentColorContrast, #80c7ff);
+        }
+        .cslgSettingsPanel .cslgClear:enabled:is(:hover, :focus-visible), #cslgHotkeyContainer .hk-clear:hover {
+            color: #d9534f;
         }
         #cslgSettingsModal .cslgPush {
             margin-left: auto;
@@ -3446,20 +3754,54 @@ function applyStyles() {
             margin-right: auto;
             text-align: left;
         }
-        #cslgMatchCount {
+        #cslgInfoContainer .cslgSettingsColumns {
+            align-items: stretch;
+        }
+        .cslgFields {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+            gap: 12px;
+            padding: 12px;
+        }
+        .cslgFields + .cslgFields {
+            padding-top: 0;
+        }
+        .cslgFields .cslgCheckbox {
+            align-self: end;
+            min-height: 30px;
+        }
+        #cslgQuizDifficultyRangeInput {
+            max-width: 120px;
+        }
+        #cslgAnswerEditor {
+            overflow: visible;
+        }
+        #cslgAnswerEditor h4 {
+            border-radius: 4px 4px 0 0;
+        }
+        #cslgAnswerEditor .cslgToolbar {
+            align-items: flex-end;
+        }
+        #cslgAnswerEditor .cslgToolbar > i {
+            margin-bottom: 8px;
             opacity: .8;
         }
+        #cslgAnswerEditor .awesomplete {
+            width: 100%;
+        }
         #cslgAnswerProgress {
-            height: 5px;
+            margin: 0;
+            height: 4px;
+            border-radius: 0;
         }
-        #cslgAnswerTable tbody tr {
-            cursor: pointer;
+        .cslgHint {
+            font-size: 12px;
+            opacity: .8;
         }
-        #cslgAnswerTable .cslgResolved .newName {
-            color: var(--successColor, #5cb85c);
-        }
-        #cslgAnswerTable tbody tr:hover {
-            color: var(--accentColorContrast, #4497ea);
+        #cslgListImportStatus {
+            font-size: 16px;
+            font-weight: 500;
+            overflow-wrap: anywhere;
         }
         #cslgMergeBadge {
             font-size: .85em;
@@ -3469,7 +3811,7 @@ function applyStyles() {
             display: flex;
             flex: 1 1 120px;
             flex-direction: column;
-            gap: 2px;
+            gap: 4px;
             min-width: 0;
             margin: 0;
             font-weight: normal;
@@ -3479,89 +3821,155 @@ function applyStyles() {
             opacity: 0.8;
         }
         #cslgSettingsModal .cslgRowTitle {
-            font-size: 14px;
+            font-size: 13px;
             opacity: 0.8;
         }
-        #cslgSettingsModal .cslgCheckbox {
+        .cslgSettingsPanel .cslgCheckbox {
             display: inline-flex;
             align-items: center;
             gap: 6px;
-            margin: 0;
-            font-size: 14px;
-            font-weight: normal;
+            font-size: 13px;
             cursor: pointer;
         }
-        #cslgSettingsModal .cslgCheckbox input {
+        .cslgCheckbox input[type="checkbox"] {
             flex: none;
+            width: 14px;
+            height: 14px;
             margin: 0;
+            accent-color: var(--accentColor, #337ab7);
         }
-        #cslgSettingsModal .cslgFormRow {
+        .cslgFormRow {
             display: grid;
-            grid-template-columns: 126px minmax(0, 1fr);
+            grid-template-columns: 96px minmax(0, 1fr);
             align-items: center;
-            gap: 6px 16px;
-            padding-block: 6px;
+            gap: 6px 12px;
+            padding: 9px 12px;
+            border-top: var(--cslgDivider);
         }
-        #cslgSettingsModal .cslgFormRow:first-child {
-            padding-block-start: 0;
+        #cslgSongListModeSelect {
+            padding: 0;
+            background: transparent;
+            border: 0;
+            color: inherit;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
         }
-        #cslgSettingsModal .cslgFormRow:last-child {
-            padding-block-end: 0;
+        #cslgSongListModeSelect:focus {
+            outline: none;
+            box-shadow: none;
         }
-        #cslgSettingsModal .cslgFormRow + .cslgFormRow {
-            border-top: 1px solid rgba(255, 255, 255, 0.12);
+        .cslgSourceRow {
+            display: flex;
+            flex: 1 1 460px;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
         }
-        #cslgSettingsModal .cslgStatus:empty {
+        .cslgInputGroup {
+            display: flex;
+            flex: 1 1 230px;
+            min-width: 0;
+        }
+        #cslgFilterListRow .cslgInputGroup:first-child {
+            flex: 0 1 auto;
+        }
+        .cslgInputGroup .form-control {
+            min-width: 0;
+            width: auto;
+            padding-inline: 8px;
+        }
+        .cslgInputGroup input.form-control, #cslgPreviousGameSelect {
+            flex: 1 1 0;
+        }
+        .cslgInputGroup > :not(:first-child) {
+            margin-left: -1px;
+            border-top-left-radius: 0;
+            border-bottom-left-radius: 0;
+        }
+        .cslgInputGroup > :not(:last-child) {
+            border-top-right-radius: 0;
+            border-bottom-right-radius: 0;
+        }
+        .cslgInputGroup > :focus {
+            z-index: 1;
+        }
+        #cslgFilterListMatchCaseCheckbox {
+            appearance: none;
+            flex: none;
+            height: 34px;
+            margin: 0 0 0 -1px;
+            padding: 6px 10px;
+            font-weight: bold;
+            line-height: inherit;
+            cursor: pointer;
+        }
+        #cslgFilterListMatchCaseCheckbox::before {
+            content: "Aa";
+        }
+        #cslgFilterListMatchCaseCheckbox:checked {
+            background: var(--accentColor, #337ab7);
+            border-color: transparent;
+            color: #fff;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+        }
+        @media (max-width: 520px) {
+            #cslgAnisongdbSearchRow {
+                display: contents;
+            }
+            #cslgAnisongdbSearchRow .cslgInputGroup {
+                order: 1;
+                flex-basis: 100%;
+            }
+            #cslgAnisongdbToggleFiltersButton {
+                margin-left: auto;
+            }
+            #cslgAnisongdbSearchButton span {
+                display: none;
+            }
+        }
+        #cslgFileUploadInput, #cslgSongListWarning:empty {
             display: none;
         }
-        #cslgSettingsModal .cslgStatus {
-            font-size: 14px;
+        .cslgPlaylistPanel > h4 {
+            position: relative;
+            padding: 8px 12px;
+        }
+        .cslgPlaylistPanel:has(tbody:not(:empty)) > h4::after {
+            content: "";
+            position: absolute;
+            inset: auto 12px 0;
+            height: 1px;
+            background: color-mix(in srgb, currentColor 20%, transparent);
+        }
+        #cslgSongListWarning {
+            padding: 8px 12px;
             overflow-wrap: anywhere;
-        }
-        #cslgSongListTopRow {
-            display: flex;
-            align-items: flex-start;
-            flex-wrap: wrap;
-            gap: 6px;
-        }
-        #cslgSongListTopRow .cslgToolbar {
-            align-items: center;
-            column-gap: 6px;
-        }
-        #cslgSongListTopRow .cslgModeField {
-            flex: 0 1 140px;
-        }
-        #cslgSourceControls {
-            display: flex;
-            flex-direction: column;
-            align-self: stretch;
-            flex: 1 1 440px;
-            min-width: 0;
-        }
-        #cslgSongListTopRow .cslgToolbar > :is(button, .cslgCheckbox, #cslgAnisongdbModeSelect, #cslgFilterModeSelect, #cslgFilterKeySelect) {
-            flex: none;
-        }
-        #cslgAnisongdbModeSelect {
-            width: 120px;
-        }
-        #cslgFilterListRow > select {
-            width: auto;
-        }
-        #cslgSongListTopRow :is(#cslgAnisongdbQueryInput, #cslgPreviousGameSelect, #cslgFilterListInput) {
-            flex: 1 1 85px;
-            min-width: 0;
-            width: auto;
+            background: var(--cslgPanelHeader);
+            color: #f0ad4e;
         }
         #cslgSettingsModal .cslgGrip {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            width: 100%;
+            height: 30px;
+            line-height: 1;
             cursor: grab;
             touch-action: none;
-            color: inherit;
-            opacity: .55;
-            padding: 3px 5px;
-            margin-right: 2px;
         }
-        #cslgSettingsModal .cslgGrip:hover, #cslgSettingsModal .cslgGrip:focus {
-            opacity: 1;
+        .cslgGrip::before {
+            content: "";
+            flex: 0 0 12px;
+            height: 18px;
+            background: radial-gradient(circle, currentColor 1.5px, transparent 1.8px) 0 0 / 6px 6px;
+            opacity: .8;
+        }
+        .cslgGrip:focus-visible {
+            outline: 2px solid var(--accentColorContrast, #80c7ff);
         }
         #cslgSettingsModal .cslgReordering {
             cursor: grabbing;
@@ -3578,13 +3986,6 @@ function applyStyles() {
         }
         #cslgSettingsModal .cslgReordering .cslgGrip {
             cursor: grabbing;
-        }
-        #cslgAnisongdbFilterOptions .cslgFormRow {
-            grid-template-columns: 84px minmax(0, 1fr);
-            column-gap: 10px;
-        }
-        #cslgAnisongdbFilterOptions .cslgCheckGroup {
-            gap: 4px 12px;
         }
         #cslgAnisongdbFilterOptions .cslgCreatorFilters {
             display: flex;
@@ -3603,85 +4004,130 @@ function applyStyles() {
         #cslgAnisongdbFilterOptions .cslgLimitField input {
             width: 54px;
         }
-        #cslgFileUploadRow {
-            margin-block: auto;
+        .cslgPlaylistTable {
+            display: flex;
+            flex-direction: column;
+            max-height: 400px;
         }
-        #cslgFileUploadInput {
-            max-width: 100%;
+        /* Reserve the same gutter in both sections, but scroll only the songs. */
+        .cslgPlaylistTable thead {
+            flex: none;
+            overflow: hidden;
+            scrollbar-gutter: stable;
+            background: var(--cslgPanelHeader);
         }
-        #cslgSettingsModal .cslgTableScroll {
-            height: 400px;
-            overflow-y: scroll;
+        .cslgPlaylistTable tbody {
+            overflow-y: auto;
+            scrollbar-gutter: stable;
         }
-        #cslgSettingsModal .cslgAnswerScroll {
-            height: 300px;
-        }
-        @media (max-width: 600px) {
-            #cslgSettingsModal .cslgFormRow, #cslgAnisongdbFilterOptions .cslgFormRow {
-                grid-template-columns: minmax(0, 1fr);
-            }
-        }
-        #cslgSettingsModal .cslgPlaylistTable {
+        .cslgPlaylistTable tr {
+            display: table;
             width: 100%;
             table-layout: fixed;
         }
-        #cslgSettingsModal .cslgPlaylistTable :is(th, td) {
-            padding: 4px 6px;
+        .cslgAnswerScroll {
+            max-height: 300px;
+            overflow-y: auto;
+        }
+        .cslgPlaylistTable:has(tbody:empty), .cslgPlaylistTable:has(tbody tr) + p {
+            display: none;
+        }
+        .cslgSettingsPanel table {
+            width: 100%;
+            text-align: left;
+            color: inherit;
+        }
+        #cslgAnswerTable {
+            table-layout: fixed;
+        }
+        .cslgSettingsPanel :is(th, td) {
+            padding: 7px 6px;
             overflow-wrap: anywhere;
             vertical-align: middle;
+            border-top: var(--cslgDivider);
+        }
+        .cslgPlaylistTable th {
+            border-top: 0;
+        }
+        #cslgAnswerTable th {
+            position: sticky;
+            top: 0;
+            z-index: 1;
+            background: color-mix(in srgb, currentColor 4%, var(--cslgPanelBackground, #333333));
+        }
+        .cslgSettingsPanel th {
+            font-size: 13px;
+            font-weight: 600;
+        }
+        :where(.cslgPlaylistTable, #cslgAnswerTable) tbody tr:nth-child(even) {
+            background: color-mix(in srgb, currentColor 2%, transparent);
+        }
+        .cslgSettingsPanel tbody tr:hover {
+            background: color-mix(in srgb, currentColor 6%, transparent);
+        }
+        @media (max-width: 600px) {
+            .cslgFormRow {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            #cslgAnswerEditor .cslgToolbar > i {
+                display: none;
+            }
+            #cslgAnswerEditor .cslgField {
+                flex-basis: 100%;
+            }
         }
         #cslgSettingsModal .cslgPlaylistTable .number {
-            width: 68px;
+            width: 64px;
+            text-align: center;
             white-space: nowrap;
             font-variant-numeric: tabular-nums;
         }
         #cslgSettingsModal .cslgPlaylistTable .difficulty {
-            width: 46px;
-            text-align: right;
+            width: 48px;
+            text-align: center;
             font-variant-numeric: tabular-nums;
         }
         #cslgSettingsModal .cslgPlaylistTable .action {
-            width: 84px;
+            width: 93px;
+        }
+        #cslgMergedSongListTable .action {
+            width: 68px;
         }
         #cslgSettingsModal .cslgTableDetail {
             font-size: 12px;
             font-weight: normal;
             opacity: .8;
         }
-        #cslgSettingsModal .cslgSortDetails, #cslgSettingsModal .cslgRowActions {
-            display: flex;
-            align-items: center;
-            gap: 6px;
+        .cslgPlaylistTable th .cslgTableDetail {
+            display: inline-block;
+            margin-inline-start: 12px;
         }
-        #cslgSettingsModal .cslgSortDetails {
-            flex-wrap: wrap;
+        @media (max-width: 560px) {
+            .cslgPlaylistTable th .cslgTableDetail {
+                display: block;
+                margin-inline-start: 0;
+            }
         }
-        #cslgSettingsModal .cslgSortButton {
-            padding: 0;
-            border: 0;
-            color: inherit;
-            font: inherit;
-            white-space: normal;
-        }
-        #cslgSettingsModal .cslgSortCaret {
-            margin-left: 3px;
-        }
-        #cslgSettingsModal .cslgRowActions button {
-            width: 20px;
-            padding: 2px 0;
-            color: inherit;
-            font-size: 14px;
-        }
-        #cslgSettingsModal .cslgRowActions button:focus {
+        .cslgSortButton:focus:not(:focus-visible) {
             outline: none;
             box-shadow: none;
         }
-        #cslgSettingsModal .cslgPlaylistTable tr:has(.cslgRowActions button:is(:hover, :focus-visible)) td:not(.action),
-        #cslgSettingsModal .cslgSongLinksButton:is(:hover, :focus-visible) {
-            color: var(--accentColorContrast, #4497ea);
+        .cslgSortCaret {
+            margin-left: 3px;
         }
-        #cslgSettingsModal .cslgMergeSongButton:is(:hover, :focus-visible) {
-            color: #5cb85c;
+        #cslgSettingsModal .cslgRowActions {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+        }
+        .cslgRowActions button {
+            width: 26px;
+            height: 26px;
+            font-size: 14px;
+        }
+        #cslgSettingsModal .cslgMergeSongButton:is(:hover, :focus-visible, :disabled) {
+            color: var(--successColor, #5cb85c);
+            opacity: 1;
         }
         #cslgSettingsModal .cslgRemoveSongButton:is(:hover, :focus-visible) {
             color: #d9534f;
@@ -3700,62 +4146,67 @@ function applyStyles() {
             #cslgSettingsModal .cslgPlaylistTable .number { width: 56px; font-size: 12px; }
             #cslgSettingsModal .cslgPlaylistTable .difficulty { width: 34px; }
             #cslgSettingsModal .cslgPlaylistTable .action { width: 68px; }
-            #cslgSettingsModal .cslgRowActions { gap: 0; }
+            .cslgRowActions button { width: 20px; }
+            .cslgFields { gap: 8px; }
         }
-        #cslgAnswerTable {
-            width: 100%;
-            table-layout: fixed;
+        #cslgAnswerTable tbody tr {
+            cursor: pointer;
         }
-        #cslgAnswerTable thead tr {
-            font-weight: bold;
+        #cslgAnswerTable .oldName {
+            padding-left: 12px;
         }
         #cslgAnswerTable .edit {
-            width: 20px;
+            width: 36px;
         }
-        #cslgAnswerTable tbody i.fa-pencil:hover {
+        #cslgAnswerTable .cslgSelected {
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 24%, transparent);
+            box-shadow: inset 3px 0 var(--accentColorContrast, #80c7ff);
+        }
+        #cslgAnswerTable .cslgResolved .newName {
+            color: var(--successColor, #5cb85c);
+        }
+        #cslgAnswerTable .newName:empty::before {
+            content: "Needs review";
+        }
+        #cslgAnswerTable .cslgWarning .newName, #cslgAnswerReview.cslgWarning {
+            color: #f0ad4e;
+        }
+        #cslgHotkeyContainer td {
+            padding: 7px 10px;
+            font-size: 13px;
+        }
+        #cslgHotkeyContainer td:last-child {
+            text-align: right;
+            white-space: nowrap;
+        }
+        #cslgHotkeyContainer .hk-clear {
+            padding: 4px 8px;
+        }
+        #cslgHotkeyContainer .hk-input {
+            min-width: 68px;
+            max-width: min(190px, 46vw);
+            min-height: 27px;
+            padding: 3px 8px;
+            border: 1px solid var(--secondaryColor, #666);
+            border-radius: 4px;
+            font-size: 12px;
+            white-space: normal;
+            cursor: pointer;
+        }
+        #cslgHotkeyContainer .hk-input.unset {
+            background: transparent;
+            border-style: dashed;
+            font-size: 0;
             opacity: .8;
         }
-        #cslgAnswerTable th, #cslgAnswerTable td {
-            padding: 0 4px;
+        #cslgHotkeyContainer .hk-input.unset::after {
+            content: "Bind";
+            font-size: 12px;
         }
-        #cslgHotkeyTable {
-            justify-self: start;
-        }
-        #cslgHotkeyTable th {
-            font-weight: bold;
-            padding: 0 20px 5px 0;
-        }
-        #cslgHotkeyTable td {
-            padding: 2px 20px 2px 0;
-        }
-        #cslgHotkeyTable button.hk-clear {
-            margin-left: 6px;
-            padding: 0;
-            border: 0;
-            background: transparent;
-            box-shadow: none;
-            cursor: pointer;
-        }
-        #cslgHotkeyTable button.hk-clear:hover {
-            opacity: 0.7;
-        }
-        #cslgHotkeyTable button.hk-input {
-            color: black;
-            width: 200px;
-            cursor: pointer;
-            user-select: none;
-        }
-        #cslgHotkeyTable button.hk-input.unset {
-            color: gray;
-        }
-        .amqScriptStripedTable > thead > tr {
-            background-color: var(--primaryColor, #282828);
-        }
-        .amqScriptStripedTable > tbody > tr:nth-child(odd) {
-            background-color: var(--primaryColorContrast2, #424242);
-        }
-        .amqScriptStripedTable > tbody > tr:nth-child(even) {
-            background-color: var(--primaryColorContrast, #353535);
+        #cslgHotkeyContainer .hk-input:is(:hover, .recording) {
+            border-color: var(--accentColorContrast, #80c7ff);
+            color: var(--accentColorContrast, #80c7ff);
+            opacity: 1;
         }
     `;
     let style = document.getElementById("customSongListGameStyle");
