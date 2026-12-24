@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Avatar Store Plus
 // @namespace    https://github.com/kempanator
-// @version      0.13
+// @version      0.14
 // @description  More features for the avatar store
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -50,7 +50,6 @@ let hotkeyController;
 const hotkeyActions = {
     toggleStore: {
         label: "Toggle Avatar Store",
-        enabled: (event) => !event.repeat,
         run: () => storeWindow.toggle()
     },
     prevPage: {
@@ -273,223 +272,155 @@ function setupFilters() {
     });
 }
 
-// Mount the store’s tab buttons and panels
+// Mount the sidebar tabs around the original AMQ avatar panel
 function setupPanels() {
-    // Create tab container (tab buttons)
-    const $tabContainer = $(`
-        <div id="aspAvatarTabContainer" class="tabContainer">
-            <button type="button" id="aspAvatarTab" class="tab clickAble selected" data-tab="aspAvatar"><span>Avatar</span></button>
-            <button type="button" id="aspSearchTab" class="tab clickAble" data-tab="aspSearch"><span>Search</span></button>
-            <button type="button" id="aspWishlistTab" class="tab clickAble" data-tab="aspWishlist"><span>Wishlist</span></button>
-            <button type="button" id="aspSettingsTab" class="tab clickAble" data-tab="aspSettings"><span>Settings</span></button>
-        </div>
-    `);
-
-    // Create avatar container and move existing children into it
-    const $avatarContainer = $(`<div id="aspAvatarContainer" class="tabSection" data-tab="aspAvatar"></div>`);
     const $bottomInner = $("#swRightColumnBottomInner");
-    $bottomInner
-        .children()
-        .not(".ps__scrollbar-x-rail, .ps__scrollbar-y-rail")
-        .appendTo($avatarContainer);
-    $avatarContainer.find("#swRightColumnActionButtonContainer").after($(`
-        <div id="aspAvatarButtonRow">
-            <div class="asp-goto-group">
-                <span style="font-size: 20px;">Find</span>
-                <div class="btn-group" role="group">
-                    <button type="button" id="aspGoToAvatarBtn" class="btn btn-default asp-goto-btn" title="Open the current avatar in the store">
-                        <i class="fa fa-user" aria-hidden="true"></i>
-                    </button>
-                    <button type="button" id="aspGoToBackgroundBtn" class="btn btn-default asp-goto-btn" title="Open the current background in the store">
-                        <i class="fa fa-picture-o" aria-hidden="true"></i>
-                    </button>
-                </div>
-            </div>
-            <div class="btn-group" role="group">
-                <button type="button" id="aspRandomizeButton" class="btn btn-primary" title="Randomize the current avatar/background (obeys filters)">Randomize</button>
-                <button type="button" id="aspRandomizeOptionsToggle" class="btn btn-primary asp-randomize-options-caret-btn" title="Show or hide randomize options">
-                    <i id="aspRandomizeOptionsCaret" class="fa fa-caret-down" aria-hidden="true"></i>
-                </button>
-            </div>
-        </div>
-        <div id="aspRandomizeOptionsPanel" class="asp-randomize-options-panel" style="display: none;">
-            <div class="asp-randomize-options-inner">
-                <label class="aspRandLabel">
-                    <input type="checkbox" id="aspRandPartAvatar" checked> Avatar
-                </label>
-                <label class="aspRandLabel">
-                    <input type="checkbox" id="aspRandPartBackground" checked> Background
-                </label>
-                <label class="aspRandLabel">
-                    <input type="checkbox" id="aspRandPartAccessory"> Accessory
-                </label>
-            </div>
-        </div>
-    `));
-
-    // Search tab panel
-    const $searchContainer = $(`
-        <div id="aspSearchContainer" class="tabSection" data-tab="aspSearch">
-            <div id="aspSearchRow">
-                <input type="search" id="aspSearchInput" class="form-control" placeholder="Search avatar list…" autocomplete="off" spellcheck="false">
-                <button type="button" id="aspSearchPrevBtn" class="btn btn-default asp-search-button" title="Previous outfit page (filtered by search if active) — Shift+Enter">
-                    <i class="fa fa-arrow-left" aria-hidden="true"></i>
-                </button>
-                <button type="button" id="aspSearchNextBtn" class="btn btn-default asp-search-button" title="Next outfit page (filtered by search if active) — Enter">
-                    <i class="fa fa-arrow-right" aria-hidden="true"></i>
-                </button>
-            </div>
-            <div id="aspSearchSummary" class="asp-search-summary">
-                <div id="aspSearchMatches" class="asp-search-summary-line"></div>
-                <div id="aspSearchPage" class="asp-search-summary-line"></div>
-            </div>
-            <div id="aspContextPanel" class="asp-context-panel">
-                <div id="aspContextName" class="asp-context-name">—</div>
-                <div id="aspContextOwned" class="asp-context-owned">
-                    <span class="asp-context-owned-label">Owned:</span>
-                    <div class="asp-progress" title="Unlocked / total in this view">
-                        <div id="aspContextProgressBar" class="asp-progress-bar"></div>
-                        <span id="aspContextProgressText" class="asp-progress-text">0%</span>
-                    </div>
-                    <span id="aspContextOwnedFraction" class="asp-context-owned-fraction">0/0</span>
-                </div>
-                <div id="aspContextBreakdown" class="asp-context-breakdown"></div>
-            </div>
-            <h4>Bulk Buy</h4>
-            <p class="asp-bulk-note">Store filters and search apply</p>
-            <button type="button" id="aspBuyAllBtn" class="btn btn-default" title="Review matching skins on this page">Buy</button>
+    const $avatarContainer = $('<div id="aspAvatarContainer" class="tabSection" data-tab="aspAvatar"></div>');
+    $bottomInner.children().not(".ps__scrollbar-x-rail, .ps__scrollbar-y-rail").appendTo($avatarContainer);
+    const $tabs = $(/*html*/`
+        <div id="aspAvatarTabContainer">
+            <button type="button" id="aspAvatarTab" data-tab="aspAvatar">Avatar</button>
+            <button type="button" id="aspSearchTab" data-tab="aspSearch">Search</button>
+            <button type="button" id="aspWishlistTab" data-tab="aspWishlist">Wishlist</button>
+            <button type="button" id="aspSettingsTab" data-tab="aspSettings">Settings</button>
         </div>
     `);
-
-    // Wishlist panel
-    const $wishlistContainer = $(`
-        <div id="aspWishlistContainer" class="tabSection" data-tab="aspWishlist">
-            <div class="asp-wishlist-sort-bar">
-                <label class="asp-wishlist-sort-label" for="aspWishlistSortMode">Sort by</label>
-                <select id="aspWishlistSortMode" class="form-control asp-wishlist-sort-select" title="Wishlist sort order">
+    const $searchContainer = $(/*html*/`
+        <div id="aspSearchContainer" class="tabSection asp-panel" data-tab="aspSearch">
+            <label id="aspSearchRow">
+                <i class="fa fa-search" aria-hidden="true"></i>
+                <input type="search" id="aspSearchInput" placeholder="Search avatar list…" autocomplete="off" spellcheck="false">
+            </label>
+            <div id="aspSearchPager">
+                <button type="button" id="aspSearchPrevBtn" title="Previous matching outfit (Shift+Enter)"><i class="fa fa-chevron-left" aria-hidden="true"></i></button>
+                <span id="aspSearchPage"></span>
+                <button type="button" id="aspSearchNextBtn" title="Next matching outfit (Enter)"><i class="fa fa-chevron-right" aria-hidden="true"></i></button>
+            </div>
+            <div id="aspSearchMatches" class="asp-line"></div>
+            <div id="aspContextPanel">
+                <div id="aspContextName" class="asp-heading"></div>
+                <div class="asp-line">
+                    <span>Owned</span>
+                    <div class="asp-progress"><div id="aspContextProgressBar"></div></div>
+                    <strong id="aspContextProgressText"></strong>
+                    <span id="aspContextOwnedFraction"></span>
+                </div>
+                <div id="aspContextBreakdown" class="asp-block"></div>
+            </div>
+            <div class="asp-block">
+                <div class="asp-heading">Bulk buy</div>
+                <div class="asp-bulk-note">
+                    Review matching skins on this page. Store filters and search apply.
+                    <button type="button" id="aspBuyAllBtn"><i class="fa fa-shopping-cart" aria-hidden="true"></i> Review purchases</button>
+                </div>
+            </div>
+        </div>
+    `);
+    const $wishlistContainer = $(/*html*/`
+        <div id="aspWishlistContainer" class="tabSection asp-panel" data-tab="aspWishlist">
+            <div class="asp-line">
+                <label for="aspWishlistSortMode">Sort by</label>
+                <select id="aspWishlistSortMode">
                     <option value="catalog">Catalog order</option>
                     <option value="alpha">Alphabetical</option>
                     <option value="tier">Tier</option>
                 </select>
-                <button type="button" id="aspWishlistSortDir" class="btn btn-default asp-wishlist-sort-dir" title="Ascending / descending">
+                <button type="button" id="aspWishlistSortDir" title="Ascending / descending">
                     <i class="fa fa-sort-amount-asc" aria-hidden="true"></i>
                 </button>
             </div>
-            <div id="aspWishlistList" class="asp-wishlist-list"></div>
+            <div id="aspWishlistList" class="asp-block"></div>
         </div>
     `);
-
-    // Settings panel with details and controls
-    const $settingsContainer = $(`
-        <div id="aspSettingsContainer" class="tabSection" data-tab="aspSettings" style="padding: 5px;">
-            <div style="text-align: center;">
-                <h4 style="margin: 5px 0;"><b>Avatar Store Plus</b></h4>
-                <div>Created by: kempanator</div>
-                <div>Version: ${GM_info.script.version}</div>
-                <div>
-                    <a href="https://github.com/kempanator/amq-scripts/blob/main/amqAvatarStorePlus.user.js" target="_blank" rel="noopener noreferrer">GitHub</a>
-                    ·
-                    <a href="https://github.com/kempanator/amq-scripts/raw/main/amqAvatarStorePlus.user.js" target="_blank" rel="noopener noreferrer">Install</a>
+    const $settingsContainer = $(/*html*/`
+        <div id="aspSettingsContainer" class="tabSection asp-panel" data-tab="aspSettings">
+            <div class="asp-identity">
+                <strong>Avatar Store Plus</strong>
+                <div>By kempanator · v${GM_info.script.version}</div>
+                <div class="asp-links">
+                    <a href="https://github.com/kempanator/amq-scripts/blob/main/amqAvatarStorePlus.user.js" target="_blank" rel="noopener noreferrer"><i class="fa fa-github" aria-hidden="true"></i> GitHub</a>
+                    <a href="https://github.com/kempanator/amq-scripts/raw/main/amqAvatarStorePlus.user.js" target="_blank" rel="noopener noreferrer"><i class="fa fa-download" aria-hidden="true"></i> Install</a>
                 </div>
             </div>
-            <div class="asp-settings-h4-row">
-                <h4>CSS</h4>
-                <div id="aspCssSettingsInfo" class="asp-info-icon" title="">
-                    <i class="fa fa-info-circle" aria-hidden="true"></i>
+            <div class="asp-block">
+                <div class="asp-heading">Store layout
+                    <i id="aspCssSettingsInfo" class="fa fa-info-circle asp-info-icon" aria-hidden="true"></i>
                 </div>
-            </div>
-            <table class="asp-settings-tile-table">
-                <tbody>
-                    <tr>
-                        <td><label for="aspAvatarTileWidth">Avatar tile width</label></td>
-                        <td class="asp-settings-tile-value"><input type="text" id="aspAvatarTileWidth"></td>
-                    </tr>
-                    <tr>
-                        <td><label for="aspAvatarTileGap">Avatar tile gap</label></td>
-                        <td class="asp-settings-tile-value"><input type="text" id="aspAvatarTileGap"></td>
-                    </tr>
-                </tbody>
-            </table>
-            <h4>Hotkeys</h4>
-            <table id="aspHotkeyTable" class="asp-settings-tile-table">
-                <thead>
-                    <tr>
-                        <th>Action</th>
-                        <th>Keybind</th>
-                    </tr>
-                </thead>
-                <tbody>
-                </tbody>
-            </table>
-            <h4>Backup</h4>
-            <div class="asp-settings-backup-row">
-                <button type="button" id="aspSettingsImport" class="btn btn-default" title="Load wishlist and settings from a JSON file">Import</button>
-                <button type="button" id="aspSettingsExport" class="btn btn-default" title="Download wishlist and settings as JSON">Export</button>
-            </div>
-            <input type="file" id="aspSettingsImportFile" accept=".json" tabindex="-1" style="display: none;">
-            <h4>Debug</h4>
-            <div class="asp-settings-checkbox-row">
-                <label for="aspLegacyFiltersToggle">
-                    <input type="checkbox" id="aspLegacyFiltersToggle" title="Show the game’s original checkbox filters in the store header">
-                    Use legacy avatar filters
+                <label class="asp-line">Avatar tile width<input type="text" id="aspAvatarTileWidth" placeholder="Default"></label>
+                <label class="asp-line">Avatar tile gap<input type="text" id="aspAvatarTileGap" placeholder="Default"></label>
+                <label class="asp-line">Use legacy avatar filters
+                    <input type="checkbox" id="aspLegacyFiltersToggle" title="Show the game's original checkbox filters in the store header">
                 </label>
-            </div>
-            <div class="asp-settings-checkbox-row">
-                <label for="aspHideFilteredAvatars">
+                <label class="asp-line">Hide filtered-out avatars
                     <input type="checkbox" id="aspHideFilteredAvatars" title="Hide outfit and color tiles that do not match the current filters instead of dimming them">
-                    Hide filtered-out avatars
                 </label>
             </div>
-            <div class="asp-settings-checkbox-row">
-                <label for="aspAvatarInfoLogging">
-                    <input type="checkbox" id="aspAvatarInfoLogging" title="Log store tile info on click">
-                    Log store tile info on click
-                </label>
+            <div class="asp-block">
+                <div class="asp-heading">Hotkeys</div>
+                <table id="aspHotkeyTable"><tbody></tbody></table>
             </div>
-            <div class="asp-settings-checkbox-row">
-                <label for="aspDisableBulkBuy">
-                    <input type="checkbox" id="aspDisableBulkBuy" title="Log bulk purchases to the console, do not spend currency">
-                    Disable bulk purchases
+            <div class="asp-block">
+                <div class="asp-heading">Script data</div>
+                <div class="asp-backup">
+                    <button type="button" id="aspSettingsImport" title="Load wishlist and settings from a JSON file"><i class="fa fa-upload" aria-hidden="true"></i> Import</button>
+                    <button type="button" id="aspSettingsExport" title="Download wishlist and settings as JSON"><i class="fa fa-download" aria-hidden="true"></i> Export</button>
+                </div>
+                <input type="file" id="aspSettingsImportFile" accept=".json" hidden>
+            </div>
+            <div class="asp-block">
+                <div class="asp-heading">Debug</div>
+                <label class="asp-line">Log store tile info on click
+                    <input type="checkbox" id="aspAvatarInfoLogging">
+                </label>
+                <label class="asp-line">Disable bulk purchases
+                    <input type="checkbox" id="aspDisableBulkBuy" title="Log bulk purchases to the console without spending currency">
                 </label>
             </div>
         </div>
     `);
-
-    // Insert all containers in order
-    $bottomInner.prepend($tabContainer, $avatarContainer, $searchContainer, $wishlistContainer, $settingsContainer);
-
+    $bottomInner.prepend($tabs, $avatarContainer, $searchContainer, $wishlistContainer, $settingsContainer);
     $searchInput = $("#aspSearchInput");
     $wishlist = $("#aspWishlistList");
-
-    $("#aspAvatarTabContainer").on("click", ".tab[data-tab]", event => {
-        switchTab(event.currentTarget.dataset.tab);
-    });
+    $tabs.on("click", "button", event => switchTab(event.currentTarget.dataset.tab));
     switchTab("aspAvatar");
 }
 
-// Add preview color names and bind the avatar controls
+// Link the preview colors to their store pages and add the randomizer below them
 function setupAvatarControls() {
-    // Slot a color-name strip above the pose row showing the active avatar and background colors
-    $aspColorNames = $(/*html*/`
-        <div id="aspColorNames">
-            <div class="asp-color-names-row">
-                <span class="asp-color-names-label">Avatar:</span>
-                <span class="asp-color-names-value" data-asp-target="avatar">—</span>
+    const $tools = $(/*html*/`
+        <div id="aspAvatarTools" class="asp-panel">
+            <div id="aspColorNames" class="asp-block">
+                <button type="button" id="aspGoToAvatarBtn" title="Find this avatar in the store">
+                    <span class="asp-color-label"><i class="fa fa-user" aria-hidden="true"></i> Avatar</span>
+                    <span data-asp-target="avatar">—</span>
+                    <i class="fa fa-search" aria-hidden="true"></i>
+                </button>
+                <button type="button" id="aspGoToBackgroundBtn" title="Find this background in the store">
+                    <span class="asp-color-label"><i class="fa fa-picture-o" aria-hidden="true"></i> Background</span>
+                    <span data-asp-target="background">—</span>
+                    <i class="fa fa-search" aria-hidden="true"></i>
+                </button>
             </div>
-            <div class="asp-color-names-row">
-                <span class="asp-color-names-label">Background:</span>
-                <span class="asp-color-names-value" data-asp-target="background">—</span>
+            <div class="asp-randomize">
+                <button type="button" id="aspRandomizeButton" title="Randomize selected parts using the store filters"><i class="fa fa-random" aria-hidden="true"></i> Randomize</button>
+                <button type="button" id="aspRandomizeOptionsToggle" title="Randomize options"><i class="fa fa-caret-down" aria-hidden="true"></i></button>
+            </div>
+            <div id="aspRandomizeOptionsPanel" style="display: none;">
+                <label><input type="checkbox" id="aspRandPartAvatar" checked> Avatar</label>
+                <label><input type="checkbox" id="aspRandPartBackground" checked> Background</label>
+                <label><input type="checkbox" id="aspRandPartAccessory"> Accessory</label>
             </div>
         </div>
-    `).insertBefore("#swRightColumnBonusContainer");
-
+    `).insertAfter("#swRightColumnActionButtonContainer");
+    $aspColorNames = $tools.find("#aspColorNames");
     updateAspColorNames();
 
-    $("#aspRandomizeOptionsToggle").on("click", () => {
-        $("#aspRandomizeOptionsPanel").slideToggle(100, () => {
-            const open = $("#aspRandomizeOptionsPanel").is(":visible");
-            $("#aspRandomizeOptionsCaret").removeClass("fa-caret-down fa-caret-up").addClass(open ? "fa-caret-up" : "fa-caret-down");
-        });
+    $("#aspRandomizeOptionsToggle").on("click", function () {
+        $(this).find("i").toggleClass("fa-caret-down fa-caret-up");
+        $("#aspRandomizeOptionsPanel").stop(true, true).slideToggle(100, () => storeWindow.avatarColumn.updateScroll());
+    });
+    $("#aspRandomizeOptionsPanel").on("change", function () {
+        $("#aspRandomizeButton").prop("disabled", !this.querySelector(":checked"));
     });
     $("#aspRandomizeButton").on("click", () => randomizeSelectedParts());
     $("#aspGoToAvatarBtn").on("click", () => {
@@ -697,7 +628,9 @@ function setupSettings() {
     });
 
     hotkeyController.renderTable(document.querySelector("#aspHotkeyTable tbody"));
-
+    for (const { button, clear } of hotkeyController.editors.values()) {
+        button.before(clear);
+    }
     hotkeyController.start();
 }
 
@@ -764,12 +697,9 @@ function updateAspColorNames() {
             const c = av?.colorMap[b.colorId];
             if (c?.name) {
                 bgText = capitalizeMajorWords(c.name);
-                // When the background's source outfit differs from the worn avatar, surface it in
-                // parentheses (e.g. "Red (Winter Hibiki)"). Standard outfits collapse to just the avatar
                 if (a && a.avatarId !== b.avatarId) {
-                    bgText += av.outfitName === "Standard"
-                        ? ` (${av.avatarName})`
-                        : ` (${av.outfitName} ${av.avatarName})`;
+                    const source = av.outfitName === "Standard" ? av.avatarName : `${av.outfitName} ${av.avatarName}`;
+                    bgText += ` (${source})`;
                 }
             }
         }
@@ -987,11 +917,9 @@ function refreshWishlistTileButtons() {
         let $button = $tile.find(".asp-tile-wishlist-btn");
         const model = resolveStoreModelFromAvatarTile($tile);
         if (!$tile.hasClass("avatarTile") || $tile.hasClass("emoteLayout") || $tile.hasClass("previewTile") || !isAvatarSkinColorRow(model)) {
-            $tile.removeClass("asp-resonance-target-tile");
             $button.remove();
             return;
         }
-        $tile.toggleClass("asp-resonance-target-tile", isResonanceTarget(model.avatar.avatarId, model.colorId));
 
         if (!$button.length) {
             $button = $(/*html*/`
@@ -1142,10 +1070,10 @@ function wishlistRowHtmlFromIds(avatarId, colorId) {
                 </span>
             </div>
             <div class="asp-wishlist-row-actions" role="group">
-                <button type="button" class="btn btn-default asp-wishlist-action-btn asp-wishlist-buy">
+                <button type="button" class="asp-wishlist-buy">
                     <i class="fa fa-shopping-cart" aria-hidden="true"></i>
                 </button>
-                <button type="button" class="btn btn-default asp-wishlist-action-btn asp-wishlist-remove" title="Remove from wishlist">
+                <button type="button" class="asp-wishlist-remove" title="Remove from wishlist">
                     <i class="fa fa-trash" aria-hidden="true"></i>
                 </button>
             </div>
@@ -1253,7 +1181,7 @@ function initializeWishlistRow($row, c) {
         const colorName = c.animated ? c.animatedHeadColorName : c.name;
         const src = cdnFormater.newAvatarHeadSrc(a.avatarName, a.outfitName, a.optionName, true, colorName);
         const srcSet = cdnFormater.newAvatarHeadSrcSet(a.avatarName, a.outfitName, a.optionName, true, colorName);
-        handler.displayAvatarImage(src, srcSet, { triggerLoad: true, defaultSizes: "40px" });
+        handler.displayAvatarImage(src, srcSet, { triggerLoad: true, defaultSizes: "46px" });
     }
     $row.data("aspHeadHandler", handler);
     if (!$("#aspWishlistTab").hasClass("selected")) {
@@ -1379,10 +1307,7 @@ function setupResonance() {
     }
     observer.observe(rollSelector.targetSelector.$targetDisplay[0], { attributes: true, attributeFilter: ["class"] });
     for (const event of ["set resonance target", "ticket roll result"]) {
-        bindGameListener(event, () => {
-            refresh();
-            refreshWishlistTileButtons();
-        }, { afterClient: true });
+        bindGameListener(event, refresh, { afterClient: true });
     }
     refresh();
 }
@@ -1475,12 +1400,6 @@ function estimateRollResonance(target, selected, amount) {
     if (!target.active) return 0;
     const matches = selected && target.matchingPools.some(pool => pool.id === selected.id);
     return matches ? amount * 2 : amount;
-}
-
-// Match the native resonance target by outfit and exact color
-function isResonanceTarget(avatarId, colorId) {
-    const resonance = storeWindow.resonanceSystem;
-    return resonance.gotTarget && resonance.targetAvatarId === avatarId && resonance.targetColorId === colorId;
 }
 
 // Open the outfit and preview the exact color even when filters hide its tile
@@ -1651,7 +1570,9 @@ function renderContextBreakdown(breakdown) {
             $('<span class="asp-breakdown-icon"></span>').appendTo($row);
         }
         $('<span class="asp-breakdown-label"></span>').text(row.label).appendTo($row);
-        $('<span class="asp-breakdown-fraction"></span>').text(`${row.owned}/${row.total}`).appendTo($row);
+        const percent = row.total ? row.owned / row.total * 100 : 0;
+        $('<div class="asp-progress"><div></div></div>').appendTo($row).children().css("width", percent + "%");
+        $('<span class="asp-breakdown-fraction"></span>').text(`${row.owned} / ${row.total}`).appendTo($row);
         $container.append($row);
     }
 }
@@ -1663,13 +1584,8 @@ function updateSearchPanel() {
     const $tiles = $("#swContentAvatarContainer .swAvatarTile");
 
     // Matches / skins line (catalog totals respect current top filters via inFilter)
-    if (query) {
-        const visibleMatches = $tiles.not(".asp-search-hidden").length;
-        $("#aspSearchMatches").html(`Matches: <b>${visibleMatches}</b> here · <b>${matchCount}</b> in store`);
-    }
-    else {
-        $("#aspSearchMatches").html(`Skins: <b>${$tiles.length}</b> here · <b>${matchCount}</b> in store`);
-    }
+    const here = query ? $tiles.not(".asp-search-hidden").length : $tiles.length;
+    $("#aspSearchMatches").html(`<span>${query ? "Matches" : "Skins"}</span><span>${here} here · ${matchCount} in store</span>`);
 
     // Page line
     const index = pages.findIndex((p) => p.avatar.$topIcon.hasClass("selected"));
@@ -1685,7 +1601,7 @@ function updateSearchPanel() {
     const pct = ctx.total > 0 ? Math.round((ctx.owned / ctx.total) * 100) : 0;
     $("#aspContextProgressBar").css("width", `${pct}%`);
     $("#aspContextProgressText").text(`${pct}%`);
-    $("#aspContextOwnedFraction").text(`${ctx.owned}/${ctx.total}`);
+    $("#aspContextOwnedFraction").text(`${ctx.owned} / ${ctx.total}`);
     renderContextBreakdown(ctx.breakdown);
 }
 
@@ -2088,14 +2004,12 @@ function addHoverHelp($controls, options = {}) {
 // Select a tab and show its matching section
 function switchTab(tabKey) {
     const $tabRoot = $("#swRightColumnBottomInner");
-    const wasWishlist = $tabRoot.find(".tab.selected").attr("data-tab") === "aspWishlist";
-    $tabRoot.find(".tab").removeClass("selected");
-    $tabRoot.find(".tabSection").hide();
-    $tabRoot.find(`.tab[data-tab="${tabKey}"]`).addClass("selected");
-    $tabRoot.find(`.tabSection[data-tab="${tabKey}"]`).show();
-    if (tabKey === "aspSearch") {
-        queueMicrotask(updateSearchPanel);
-    }
+    const wasWishlist = $("#aspWishlistTab").hasClass("selected");
+    $("#aspAvatarTabContainer button").removeClass("selected").filter(`[data-tab="${tabKey}"]`).addClass("selected");
+    $tabRoot.children(".tabSection").hide().filter(`[data-tab="${tabKey}"]`).show();
+    $tabRoot.scrollTop(0);
+    if (tabKey === "aspSearch") updateSearchPanel();
+    storeWindow.avatarColumn.updateScroll();
     // Wishlist animations only change when entering or leaving the tab
     const isWishlist = tabKey === "aspWishlist";
     if (isWishlist !== wasWishlist) {
@@ -2214,14 +2128,14 @@ class HotkeyController {
         if (this.recording || !this.isSupportedEvent(event)) return;
         const key = HotkeyController.normalizeKey(event.key);
 
-        // Run all enabled matches, including while typing
+        // All matches intentionally run, including while typing and on repeated keydowns
         for (const [action, definition] of this.entries) {
             const binding = this.bindings[action];
             if (!binding.key || binding.key !== key) continue;
             if (binding.ctrl !== event.ctrlKey) continue;
             if (binding.alt !== event.altKey) continue;
             if (binding.shift !== event.shiftKey) continue;
-            if (definition.enabled && !definition.enabled(event)) continue;
+            if (definition.enabled && !definition.enabled()) continue;
 
             event.preventDefault();
             definition.run();
@@ -2304,9 +2218,7 @@ class HotkeyController {
             const row = document.createElement("tr");
             const label = document.createElement("td");
             label.textContent = definition.label;
-            const controlsCell = document.createElement("td");
-            const controls = document.createElement("div");
-            controls.className = "asp-hotkey-controls";
+            const controls = document.createElement("td");
 
             const button = document.createElement("button");
             button.type = "button";
@@ -2326,8 +2238,7 @@ class HotkeyController {
             clear.append(icon);
 
             controls.append(button, clear);
-            controlsCell.append(controls);
-            row.append(label, controlsCell);
+            row.append(label, controls);
             tbody.append(row);
             this.editors.set(action, { button, clear });
         }
@@ -2564,26 +2475,381 @@ function saveSettings(settings = getSettingsData()) {
 // Apply styles
 function applyStyles() {
     let css = /*css*/ `
-        #swRightColumnBottomInner .tabContainer > button.tab {
-            background: transparent;
-            border: 0;
+        #aspAvatarTabContainer, .asp-panel {
+            color: var(--textColor, #eee);
+            font-size: 13px;
+            line-height: 1.4;
         }
-        #swRightColumnBottomInner .tabContainer > button.tab > span {
-            display: block;
-            margin: 5px 0;
-        }
-        #aspAvatarTabContainer {
+        #aspAvatarTabContainer, #aspSearchPager, .asp-randomize, .asp-backup {
             display: flex;
-            height: auto;
+            background: var(--primaryColorContrast, #292929);
         }
-        #aspAvatarTabContainer > .tab {
-            flex: 1 1 0;
-            width: auto;
-            margin: 0;
+        #aspAvatarTabContainer button, .asp-panel button {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 0 8px;
+            min-height: 32px;
+            border: 0;
+            background: transparent;
+            font: inherit;
+            cursor: pointer;
+        }
+        #aspAvatarTabContainer button {
+            flex: 1;
+            height: 37px;
             padding: 0;
+            opacity: .8;
         }
-        #aspAvatarTabContainer .tab::before {
-            transform: none;
+        #aspAvatarTabContainer button.selected {
+            background: var(--primaryColor, #1b1b1b);
+            box-shadow: inset 0 -3px var(--accentColor, #006ab7);
+            font-weight: bold;
+            opacity: 1;
+        }
+        #aspAvatarTabContainer button:not(.selected):hover,
+        .asp-panel button:where(:not(.hk-input, .asp-randomize button, #aspBuyAllBtn)):enabled:is(:hover, :focus-visible) {
+            background: var(--secondaryColor, #424242);
+            color: var(--accentColorContrast, #80c7ff);
+            opacity: 1;
+        }
+        .asp-panel button:disabled {
+            opacity: .45;
+            cursor: default;
+        }
+        .asp-panel [hidden] {
+            display: none;
+        }
+        .asp-panel {
+            padding: 10px;
+            font-variant-numeric: tabular-nums;
+        }
+        .asp-panel label {
+            margin: 0;
+            font-weight: normal;
+        }
+        .asp-panel label:has(input[type="checkbox"]) {
+            cursor: pointer;
+        }
+        .asp-panel input[type="checkbox"] {
+            width: 14px;
+            height: 14px;
+            margin: 0;
+            flex: none;
+            accent-color: var(--accentColor, #006ab7);
+        }
+        .asp-panel :is(input[type="text"], input[type="search"], select, .hk-input) {
+            min-height: 33px;
+            min-width: 0;
+            padding: 6px 8px;
+            border: 0;
+            background: var(--primaryColor, #1b1b1b);
+            color: inherit;
+            font: inherit;
+        }
+        .asp-panel input::placeholder {
+            color: inherit;
+            opacity: .7;
+        }
+        .asp-block, .asp-heading {
+            background: var(--primaryColorContrast, #292929);
+        }
+        .asp-block + .asp-block {
+            margin-top: 10px;
+        }
+        .asp-heading, .asp-line, .asp-breakdown-row, .asp-wishlist-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 10px;
+            overflow-wrap: anywhere;
+        }
+        .asp-heading {
+            font-size: 14px;
+            font-weight: 600;
+        }
+        .asp-line {
+            justify-content: space-between;
+        }
+        .asp-block > * + *, #aspHotkeyTable tr {
+            border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+        }
+        #aspAvatarTools {
+            padding: 0 0 10px;
+        }
+        #aspColorNames button {
+            display: grid;
+            grid-template-columns: 116px minmax(0, 1fr) 16px;
+            gap: 7px;
+            width: 100%;
+            padding: 0 10px 0 0;
+            text-align: left;
+            overflow-wrap: anywhere;
+        }
+        .asp-color-label {
+            display: flex;
+            align-items: center;
+            align-self: stretch;
+            gap: 6px;
+            padding-left: 8px;
+            font-size: 12px;
+            color: var(--textColor, #eee);
+            background: var(--primaryColor, #1b1b1b);
+            clip-path: polygon(0 0, 100% 0, calc(100% - 20px) 100%, 0 100%);
+        }
+        #aspColorNames [data-asp-target] {
+            padding: 6px 0;
+        }
+        #aspColorNames i {
+            width: 14px;
+            text-align: center;
+            font-size: 13px;
+        }
+        #aspColorNames .fa-search {
+            color: color-mix(in srgb, var(--accentColor, #006ab7), var(--accentColorContrast, #80c7ff));
+        }
+        .asp-randomize {
+            margin: 8px 10px 0;
+            overflow: hidden;
+            font-size: 14px;
+            background: color-mix(in srgb, var(--accentColor, #006ab7) 85%, var(--primaryColor, #1b1b1b));
+        }
+        #aspAvatarTools .asp-randomize button:enabled:is(:hover, :focus-visible) {
+            background: var(--accentColor, #006ab7);
+        }
+        #aspRandomizeButton {
+            flex: 1;
+            /* Extend beneath the angled toggle without shifting the label. */
+            margin-right: -12px;
+            padding-right: 20px;
+        }
+        #aspRandomizeOptionsToggle {
+            background: inherit;
+            width: 53px;
+            margin-right: -12px;
+            padding-right: 15px;
+            transform: skewX(-35.5deg);
+            border-left: 2px solid var(--primaryColor, #1b1b1b);
+        }
+        #aspRandomizeOptionsToggle i {
+            transform: skewX(35.5deg);
+        }
+        #aspRandomizeOptionsPanel {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            gap: 5px;
+            padding: 9px 10px 0;
+            font-size: 12px;
+        }
+        #aspRandomizeOptionsPanel label {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        #aspSearchRow {
+            display: flex;
+            align-items: center;
+            padding-left: 10px;
+            background: var(--primaryColor, #1b1b1b);
+        }
+        #aspSearchInput {
+            flex: 1;
+        }
+        #aspSearchInput:focus {
+            outline: none;
+            box-shadow: none;
+        }
+        #aspSearchPager {
+            align-items: center;
+            justify-content: space-between;
+            margin-top: 10px;
+        }
+        #aspSearchPager button {
+            width: 42px;
+        }
+        #aspSearchMatches, .asp-bulk-note {
+            font-size: 12px;
+        }
+        #aspSearchMatches {
+            padding: 10px 0;
+            opacity: .8;
+        }
+        #aspContextPanel {
+            margin-bottom: 14px;
+        }
+        .asp-progress {
+            flex: 1;
+            height: 7px;
+            background: var(--secondaryColor, #424242);
+        }
+        .asp-progress > div {
+            height: 100%;
+            background: var(--accentColor, #006ab7);
+        }
+        .asp-breakdown-row .asp-progress {
+            flex: 0 1 64px;
+            height: 5px;
+        }
+        .asp-breakdown-icon {
+            flex: none;
+            width: 16px;
+            height: 16px;
+            object-fit: contain;
+            font-size: 14px;
+            line-height: 16px;
+            text-align: center;
+        }
+        .asp-breakdown-label {
+            flex: 1;
+            min-width: 0;
+        }
+        .asp-breakdown-fraction {
+            min-width: 42px;
+            text-align: right;
+        }
+        .asp-bulk-note {
+            padding: 10px;
+        }
+        #aspBuyAllBtn {
+            margin-top: 9px;
+            width: 100%;
+            min-height: 36px;
+            background: var(--accentColor, #006ab7);
+            font-size: 14px;
+        }
+        #aspBuyAllBtn:enabled:hover {
+            filter: brightness(1.15);
+        }
+        #aspWishlistContainer > .asp-line {
+            padding: 0 0 10px;
+        }
+        #aspWishlistSortMode {
+            flex: 1;
+        }
+        #aspWishlistSortDir {
+            background: var(--primaryColorContrast, #292929);
+            width: 34px;
+        }
+        .asp-wishlist-empty {
+            margin: 0;
+            padding: 16px 10px;
+            text-align: center;
+        }
+        .asp-wishlist-row {
+            min-height: 64px;
+            padding: 8px;
+        }
+        .asp-wishlist-row-head {
+            width: 46px;
+            height: 46px;
+            flex: none;
+            border-radius: 50%;
+            overflow: hidden;
+            background: var(--primaryColor, #1b1b1b);
+        }
+        /* AMQ disables pointer events when the avatar display mounts. */
+        .asp-wishlist-row-head.clickAble {
+            pointer-events: auto;
+        }
+        .asp-wishlist-row-head--empty {
+            display: grid;
+            place-items: center;
+            font-size: 18px;
+        }
+        .asp-wishlist-row-text {
+            flex: 1;
+            min-width: 0;
+        }
+        .asp-wishlist-color-wrap, .asp-wishlist-row-actions {
+            display: flex;
+            align-items: center;
+        }
+        .asp-wishlist-color-wrap {
+            margin-top: 4px;
+            gap: 6px;
+            font-size: 12px;
+        }
+        .asp-wishlist-color {
+            opacity: .8;
+        }
+        .asp-wishlist-tier-icon {
+            flex: none;
+            width: 16px;
+            height: 16px;
+            object-fit: contain;
+            line-height: 16px;
+            text-align: center;
+        }
+        .asp-wishlist-row-actions button {
+            width: 30px;
+            font-size: 15px;
+        }
+        .asp-identity {
+            padding-bottom: 12px;
+            text-align: center;
+        }
+        .asp-identity strong {
+            font-size: 18px;
+            font-weight: 500;
+        }
+        .asp-identity > div:first-of-type {
+            opacity: .8;
+            font-size: 12px;
+        }
+        .asp-links {
+            display: flex;
+            justify-content: center;
+            gap: 15px;
+            margin-top: 5px;
+        }
+        #aspSettingsContainer input[type="text"], #aspHotkeyTable button {
+            min-height: 27px;
+            padding: 3px 6px;
+            text-align: center;
+        }
+        #aspSettingsContainer input[type="text"] {
+            width: 84px;
+        }
+        .asp-backup {
+            gap: 2px;
+            padding: 10px;
+        }
+        .asp-backup button {
+            background: var(--secondaryColor, #424242);
+            flex: 1;
+        }
+        #aspHotkeyTable {
+            width: 100%;
+            table-layout: fixed;
+            border-collapse: collapse;
+        }
+        #aspHotkeyTable td {
+            padding: 6px 10px;
+            vertical-align: middle;
+            overflow-wrap: anywhere;
+        }
+        #aspHotkeyTable td:first-child {
+            padding-right: 0;
+        }
+        #aspHotkeyTable td:last-child {
+            text-align: right;
+        }
+        #aspHotkeyTable button {
+            vertical-align: middle;
+            font-size: 12px;
+        }
+        #aspHotkeyTable .hk-input {
+            min-width: 78px;
+            max-width: calc(100% - 24px);
+            overflow-wrap: anywhere;
+        }
+        #aspHotkeyTable .hk-input:is(.recording, :hover, :focus-visible) {
+            color: var(--accentColorContrast, #80c7ff);
+        }
+        .asp-panel .asp-wishlist-remove:enabled:hover, #aspHotkeyTable .hk-clear:hover {
+            color: var(--dangerColor, #d9534f);
         }
         #swContentAvatarContainer {
             padding-top: 135px;
@@ -2680,7 +2946,6 @@ function applyStyles() {
         }
         .asp-stf-seg.active {
             background: var(--accentColor, #006ab7);
-            color: #ffffff;
             font-weight: 700;
             padding: 2px 5px;
             opacity: 1;
@@ -2755,207 +3020,6 @@ function applyStyles() {
         .asp-stf-tier:hover .asp-stf-tier-icon {
             filter: drop-shadow(0 0 2px gray);
         }
-        #swRightColumnBottomInner input {
-            color: black;
-        }
-        #aspSettingsContainer .asp-settings-tile-table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        #aspSettingsContainer .asp-settings-tile-table td,
-        #aspSettingsContainer .asp-settings-tile-table th {
-            padding: 4px 8px 4px 0;
-            vertical-align: middle;
-        }
-        #aspSettingsContainer .asp-settings-tile-table thead th {
-            font-weight: bold;
-        }
-        #aspSettingsContainer .asp-settings-tile-table td:first-child,
-        #aspSettingsContainer .asp-settings-tile-table th:first-child {
-            white-space: nowrap;
-        }
-        #swRightColumnBottomInner #aspSettingsContainer .asp-settings-tile-table .asp-settings-tile-value input[type="text"] {
-            width: 100%;
-            max-width: 120px;
-            min-width: 60px;
-            box-sizing: border-box;
-        }
-        #aspSettingsContainer .asp-settings-checkbox-row input[type="checkbox"] {
-            width: auto;
-            margin-right: 5px;
-        }
-        #aspSettingsContainer h4 {
-            margin: 15px 0 5px 0;
-        }
-        #aspSettingsContainer .asp-settings-h4-row {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            margin: 15px 0 5px 0;
-        }
-        #aspSettingsContainer .asp-settings-h4-row h4 {
-            margin: 0;
-        }
-        #aspSettingsContainer .asp-settings-backup-row {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            align-items: center;
-            margin-bottom: 6px;
-        }
-        #aspSearchRow {
-            display: flex;
-            gap: 4px;
-        }
-        .asp-search-button {
-            padding: 6px 10px;
-        }
-        .asp-search-summary {
-            margin-top: 8px;
-            font-size: 12px;
-            line-height: 1.45;
-        }
-        .asp-search-summary-line {
-            margin: 2px 0;
-        }
-        .asp-context-panel {
-            margin-top: 12px;
-            padding: 8px;
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            border-radius: 4px;
-        }
-        .asp-context-name {
-            font-size: 18px;
-            font-weight: 700;
-            line-height: 1.2;
-            text-align: center;
-            word-break: break-word;
-            margin-bottom: 6px;
-        }
-        .asp-context-owned {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            font-size: 12px;
-            margin: 0 30px 6px 30px;
-        }
-        .asp-context-owned-label {
-            opacity: 0.75;
-            flex: 0 0 auto;
-        }
-        .asp-progress {
-            position: relative;
-            flex: 1 1 auto;
-            min-width: 60px;
-            height: 14px;
-            border-radius: 3px;
-            background: var(--secondaryColor, #424242);
-            overflow: hidden;
-        }
-        .asp-progress-bar {
-            position: absolute;
-            inset: 0 auto 0 0;
-            width: 0%;
-            background: var(--accentColor, #006ab7);
-            transition: width .2s ease-out;
-        }
-        .asp-progress-text {
-            position: absolute;
-            inset: 0;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 11px;
-            font-weight: 600;
-            color: #ffffff;
-            text-shadow: 0 0 2px rgba(0, 0, 0, 0.7);
-            pointer-events: none;
-        }
-        .asp-context-owned-fraction {
-            flex: 0 0 auto;
-            font-variant-numeric: tabular-nums;
-        }
-        .asp-context-breakdown {
-            display: grid;
-            grid-template-columns: auto auto auto;
-            justify-content: center;
-            row-gap: 2px;
-            column-gap: 6px;
-            font-size: 12px;
-        }
-        .asp-breakdown-row {
-            display: contents;
-        }
-        .asp-breakdown-icon {
-            width: 16px;
-            height: 16px;
-            object-fit: contain;
-            align-self: center;
-            font-size: 14px;
-            line-height: 16px;
-            text-align: center;
-        }
-        .asp-breakdown-label {
-            opacity: 0.85;
-            align-self: center;
-            word-break: break-word;
-        }
-        .asp-breakdown-fraction {
-            font-variant-numeric: tabular-nums;
-            align-self: center;
-            text-align: right;
-        }
-        .asp-bulk-note {
-            margin: 2px 0 8px 0;
-            font-size: 11px;
-            opacity: 0.75;
-            line-height: 1.35;
-        }
-        #aspAvatarButtonRow {
-            display: flex;
-            justify-content: space-between;
-            margin-bottom: 5px;
-            padding: 0 10px;
-        }
-        #aspColorNames {
-            padding: 0 10px 6px 10px;
-            font-size: 12px;
-            line-height: 1.3;
-        }
-        .asp-color-names-row {
-            display: flex;
-            gap: 8px;
-        }
-        .asp-color-names-label {
-            opacity: 0.6;
-        }
-        .asp-goto-group {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-        }
-        .asp-goto-btn {
-            width: 34px;
-            padding: 6px 0;
-        }
-        .asp-randomize-options-caret-btn {
-            padding-left: 10px;
-            padding-right: 10px;
-        }
-        .asp-randomize-options-inner {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 3px 12px;
-        }
-        .aspRandLabel {
-            margin: 0;
-        }
-        #aspBulkBuyRow {
-            margin-top: 10px;
-            flex-shrink: 0;
-            width: 100%;
-        }
         .asp-bulk-skin-list {
             max-height: 12rem;
             overflow-y: auto;
@@ -2990,23 +3054,6 @@ function applyStyles() {
         }
         .swAvatarTile .asp-tile-wishlist-btn.wishlisted {
             color: #d9534f;
-        }
-        .asp-wishlist-sort-bar {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex-wrap: wrap;
-        }
-        .asp-wishlist-sort-label {
-            margin: 0;
-        }
-        .asp-wishlist-sort-select {
-            width: 140px;
-            padding: 0 5px;
-        }
-        .asp-wishlist-sort-dir {
-            flex: 0 0 auto;
-            padding: 6px 10px;
         }
         #aspResonanceEstimate {
             display: flex;
@@ -3084,128 +3131,6 @@ function applyStyles() {
         #swTicketRewardCenter:has(#swTicketRollExecuteContainer:not(.hide) #swTicketRollExecuteHoverInner:not(.disabled)) + #aspRollResonance {
             display: block;
         }
-        #swContentAvatarContainer .asp-resonance-target-tile {
-            outline: 2px solid var(--accentColorContrast, #4497ea);
-            outline-offset: -2px;
-        }
-        .asp-wishlist-list {
-            margin-top: 4px;
-        }
-        .asp-wishlist-empty {
-            margin: 0;
-            font-size: 12px;
-        }
-        .asp-wishlist-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            padding: 6px 4px;
-            border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-        }
-        .asp-wishlist-row-head {
-            flex: 0 0 auto;
-            width: 40px;
-            height: 40px;
-            border-radius: 4px;
-            overflow: hidden;
-            background: rgba(0, 0, 0, 0.08);
-            cursor: pointer;
-            pointer-events: auto;
-        }
-        .asp-wishlist-row-head--empty {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 18px;
-            cursor: default;
-        }
-        .asp-wishlist-row-head-img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-            display: block;
-        }
-        .asp-wishlist-row-text {
-            flex: 1 1 auto;
-            min-width: 0;
-            display: flex;
-            flex-direction: column;
-            gap: 2px;
-            font-size: 12px;
-        }
-        .asp-wishlist-name {
-            font-weight: 600;
-        }
-        .asp-wishlist-color-wrap {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-        }
-        .asp-wishlist-color {
-            opacity: .7;
-        }
-        .asp-wishlist-tier-icon {
-            width: 14px;
-            height: 14px;
-            object-fit: contain;
-            flex-shrink: 0;
-        }
-        i.asp-wishlist-tier-icon {
-            width: 14px;
-            height: 14px;
-            font-size: 14px;
-            line-height: 14px;
-            text-align: center;
-        }
-        .asp-wishlist-row-actions {
-            flex: 0 0 auto;
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            margin-right: 8px;
-        }
-        .asp-wishlist-row-actions .asp-wishlist-action-btn {
-            width: 25px;
-            height: 25px;
-            padding: 0;
-            box-sizing: border-box;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-        #aspWishlistList .asp-wishlist-buy:disabled {
-            opacity: 0.5;
-            cursor: default;
-        }
-        #aspHotkeyTable th:first-child {
-            width: 1%;
-        }
-        #aspHotkeyTable .asp-hotkey-controls {
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) 20px;
-            align-items: center;
-            gap: 6px;
-        }
-        #aspHotkeyTable button.hk-clear {
-            padding: 0;
-            border: 0;
-            background: transparent;
-            box-shadow: none;
-            cursor: pointer;
-        }
-        #aspHotkeyTable button.hk-clear:hover {
-            opacity: 0.7;
-        }
-        #aspHotkeyTable button.hk-input {
-            overflow-wrap: anywhere;
-            color: black;
-            cursor: pointer;
-            user-select: none;
-        }
-        #aspHotkeyTable button.hk-input.unset {
-            color: gray;
-        }
     `;
     if (avatarTileWidth) css += `
         .swAvatarTile {
@@ -3221,15 +3146,12 @@ function applyStyles() {
         }
     `;
     let style = document.getElementById("avatarStorePlusStyle");
-    if (style) {
-        style.textContent = css.trim();
-    }
-    else {
+    if (!style) {
         style = document.createElement("style");
         style.id = "avatarStorePlusStyle";
-        style.textContent = css.trim();
         document.head.appendChild(style);
     }
+    style.textContent = css.trim();
 }
 
 startScript();
