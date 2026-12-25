@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Mega Commands
 // @namespace    https://github.com/kempanator
-// @version      0.188
+// @version      0.189
 // @description  Commands for AMQ Chat
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -1696,33 +1696,29 @@ const commandRegistry = [
     },
     {
         aliases: ["genre", "genres"],
-        description: "Include genres by name or ID.",
+        description: "Filter genres by name or ID. Prefix an entry with + to include, - to exclude, or ~ to make it optional. Unmarked entries are included.",
         category: "Room settings",
         usage: ["/genre [name or ID, ...]"],
         examples: [
-            ["Action, Comedy", "Include Action and Comedy"],
+            ["action, +comedy", "Include Action and Comedy"],
+            ["-horror", "Exclude Horror"],
+            ["~action, ~comedy", "Mark Action and Comedy as optional"],
             ["", "Clear the genre filter"],
         ],
-        run(context) {
-            const matches = context.args.length ? resolveNameOrIdList(context, idTranslator.genreNames) : [];
-            if (!matches) return;
-            return changeGameSettings({ genre: matches.map(result => ({ id: result.id, state: 1 })) });
-        },
+        run: context => applyRoomFilter(context, "genre", idTranslator.genreNames),
     },
     {
         aliases: ["tag", "tags"],
-        description: "Include tags by name or ID.",
+        description: "Filter tags by name or ID. Prefix an entry with + to include, - to exclude, or ~ to make it optional. Unmarked entries are included.",
         category: "Room settings",
         usage: ["/tag [name or ID, ...]"],
         examples: [
-            ["Isekai", "Include the Isekai tag"],
+            ["+non-fiction", "Include the Non-fiction tag"],
+            ["-isekai", "Exclude the Isekai tag"],
+            ["~isekai, ~parody", "Mark Isekai and Parody as optional"],
             ["", "Clear the tag filter"],
         ],
-        run(context) {
-            const matches = context.args.length ? resolveNameOrIdList(context, idTranslator.tagNames) : [];
-            if (!matches) return;
-            return changeGameSettings({ tags: matches.map(result => ({ id: result.id, state: 1 })) });
-        },
+        run: context => applyRoomFilter(context, "tags", idTranslator.tagNames),
     },
     {
         aliases: ["playerscore", "pscore"],
@@ -1778,7 +1774,7 @@ const commandRegistry = [
         pickerAvailable: type => type === "chat" && quiz.inQuiz && quiz.isHost,
         run(context) {
             if (!quiz.inQuiz) return;
-            socket.sendCommand({ type: "quiz", command: `quiz ${quiz.pauseButton.pauseOn ? "unpause" : "pause"}` });
+            requestQuizPause();
         },
     },
     {
@@ -2459,7 +2455,7 @@ const commandRegistry = [
             }
             if (lobby.inLobby) return socket.sendCommand({ type: "lobby", command: "change to player" });
             if (!quiz.inQuiz || !quiz.isSpectator) return;
-            if (quiz.lateJoinButton.$body.is(":visible")) {
+            if (!quiz.cslActive && quiz.lateJoinButton.$body.is(":visible")) {
                 socket.sendCommand({ type: "quiz", command: "late join game" });
             }
             else toggleOneTimeAutoSwitch(context, "player");
@@ -2476,7 +2472,7 @@ const commandRegistry = [
     },
     {
         aliases: ["host"],
-        description: "Promote player to host.",
+        description: "Promote a player to host. Changing hosts ends an active CSL quiz.",
         category: "Room and quiz",
         usage: ["/host <player>"],
         examples: [["Hibiki", "Make Hibiki the host"]],
@@ -2504,11 +2500,12 @@ const commandRegistry = [
     },
     {
         aliases: ["lobby", "lb", "returntolobby"],
-        description: "Start return to lobby vote.",
+        description: "Start a return-to-lobby vote, or stop the current CSL quiz as host.",
         category: "Room and quiz",
         usage: ["/lobby"],
         run(context) {
             if (!quiz.inQuiz || !quiz.isHost) return;
+            if (quiz.cslActive) return quiz.startReturnLobbyVote();
             socket.sendCommand({ type: "quiz", command: "start return lobby vote" });
         },
     },
@@ -2643,7 +2640,7 @@ const commandRegistry = [
         category: "Room and quiz",
         async run(context) {
             const { reply } = context;
-            if (lobby.inLobby) reply(lobby.gameId);
+            if (lobby.inLobby || quiz.cslActive) reply(lobby.gameId);
             else if (quiz.inQuiz || battleRoyal.inView) reply((await requestOwnGameInvite()).gameId);
         },
     },
@@ -5089,6 +5086,18 @@ async function prepareNextSongAudio(data) {
     }
 }
 
+// Use CSL's start window and seek from the excerpt's end for reverse playback
+function getCustomAudioStart(entry, rate) {
+    const duration = entry.buffer.duration;
+    const sample = entry.startPoint / 100;
+    if (!quiz.cslActive) {
+        return Math.max(0, Math.min(sample * duration, duration - rate * entry.playLength - 3));
+    }
+    const reserved = entry.playLength + (quiz.fullSongRange ? 0 : 10);
+    const start = Math.floor(Math.max(0, duration - reserved) * sample);
+    return acReverse ? Math.max(0, duration - start - entry.playLength) : start;
+}
+
 // Play a cached song at the current elapsed position, retaining the original buffer for toggles
 function playCustomAudio() {
     stopCustomAudio();
@@ -5123,7 +5132,7 @@ function playCustomAudio() {
     const buffer = acReverse ? entry.reversed : entry.buffer;
     const rate = acPlaybackRate || 1;
     const elapsed = Math.max(0, (performance.now() - song.startedAt) / 1000);
-    const start = Math.max(0, Math.min(entry.startPoint / 100 * buffer.duration, buffer.duration - rate * entry.playLength - 3));
+    const start = getCustomAudioStart(entry, rate);
     const offset = start + elapsed * rate;
     if (offset >= buffer.duration) return;
     if (!commandAudioGain) {
@@ -5279,16 +5288,50 @@ function resolveNameOrId(names, text) {
         : { state: matches.length ? "ambiguous" : "unknown", query };
 }
 
-// Validate a whole lookup list before applying filters or performing a daily-quest action
-function resolveNameOrIdList(context, names) {
+// Resolve a comma-separated list and report invalid entries before applying any results
+function resolveListEntries(context, resolveEntry) {
     const queries = context.argsText.split(",").map(value => value.trim()).filter(Boolean);
-    const results = queries.map(query => resolveNameOrId(names, query));
+    const results = queries.map(resolveEntry);
     const invalid = results.filter(result => result.state !== "resolved");
     if (!queries.length || invalid.length) {
         context.reply(invalid.length ? invalid.map(result => `${result.state}: ${result.query}`).join(", ") : "Specify at least one name or ID.", true);
         return;
     }
+    return results;
+}
+
+// Resolve names and IDs for lookup commands, returning each ID once
+function resolveNameOrIdList(context, names) {
+    const results = resolveListEntries(context, query => resolveNameOrId(names, query));
+    if (!results) return;
     return [...new Map(results.map(result => [result.id, result])).values()];
+}
+
+// Apply a complete genre or tag list with an optional inclusion marker on each entry
+function applyRoomFilter(context, setting, names) {
+    if (!context.args.length) return changeGameSettings({ [setting]: [] });
+
+    const { INCLUDE, EXCLUDE, ONE_OFF } = DROPDOWN_INCLUSION_SETTINGS;
+    const markers = { "+": INCLUDE, "-": EXCLUDE, "~": ONE_OFF };
+    const matches = resolveListEntries(context, entry => {
+        const filterState = markers[entry[0]];
+        const nameOrId = filterState === undefined ? entry : entry.slice(1).trim();
+        if (!nameOrId) return { state: "missing name or ID after marker", query: entry };
+        if (Object.hasOwn(markers, nameOrId[0])) return { state: "use only one filter marker", query: entry };
+        const result = resolveNameOrId(names, nameOrId);
+        return { ...result, filterState: filterState ?? INCLUDE };
+    });
+    if (!matches) return;
+
+    const filters = new Map();
+    for (const { id, name, filterState } of matches) {
+        const previous = filters.get(id);
+        if (previous !== undefined && previous !== filterState) {
+            return context.reply(`Conflicting filter markers for ${name}. Choose one state per genre or tag.`, true);
+        }
+        filters.set(id, filterState);
+    }
+    return changeGameSettings({ [setting]: Array.from(filters, ([id, state]) => ({ id, state })) });
 }
 
 // Update the prefix input and Active tab command labels when the prefix changes
@@ -6852,18 +6895,18 @@ function commandWindowTemplate() {
                         </div>
                         <div id="mcOrderContainer" class="tabSection" data-tab="mcOrder">
                             <div class="mcSettingsColumns mcOrderEditors">
-                                <section class="mcSettingsPanel">
+                                <div class="mcSettingsPanel">
                                     ${orderToolbarTemplate("mcOrderQuizBar", "Quiz bar", "music")}
                                     <ul id="mcOrderQuizBarList" class="mcOrderList"></ul>
                                     <div class="mcOrderPreview">
                                         Quiz bar preview
                                         <div id="mcOrderQuizBarPreview"></div>
                                     </div>
-                                </section>
-                                <section class="mcSettingsPanel">
+                                </div>
+                                <div class="mcSettingsPanel">
                                     ${orderToolbarTemplate("mcOrderGearMenu", "Gear menu", "cog")}
                                     <ul id="mcOrderGearMenuList" class="mcOrderList"></ul>
-                                </section>
+                                </div>
                             </div>
                             <p class="mcSettingsHelp">Drag a row or focus its handle and use the ↑ and ↓ keys to reorder. New script buttons appear automatically.</p>
                         </div>
@@ -6885,11 +6928,11 @@ function commandWindowTemplate() {
                             </div>
                             <input id="mcLocalStorageImportFile" type="file" accept=".json" hidden>
                             <div class="mcStorageBrowser">
-                                <section class="mcSettingsPanel">
+                                <div class="mcSettingsPanel">
                                     <h4><i class="fa fa-fw fa-database" aria-hidden="true"></i> Local storage</h4>
                                     <div id="mcStorageList"></div>
-                                </section>
-                                <section id="mcStorageValue" class="mcSettingsPanel">
+                                </div>
+                                <div id="mcStorageValue" class="mcSettingsPanel">
                                     <h4>
                                         <i class="fa fa-fw fa-file-code-o" aria-hidden="true"></i>
                                         <span id="mcStorageKey">Value</span>
@@ -6907,7 +6950,7 @@ function commandWindowTemplate() {
                                         </div>
                                     </div>
                                     <pre id="mcStoragePreview" hidden></pre>
-                                </section>
+                                </div>
                             </div>
                         </div>
                         <div id="mcInfoContainer" class="tabSection" data-tab="mcInfo">
@@ -6915,7 +6958,7 @@ function commandWindowTemplate() {
                                 <i class="fa fa-terminal" aria-hidden="true"></i>
                                 <div>
                                     <strong>Mega Commands</strong>
-                                    <div>kempanator · v${GM_info.script.version}</div>
+                                    <div>By kempanator · v${GM_info.script.version}</div>
                                 </div>
                                 <div class="mcInfoLinks">
                                     <a href="https://github.com/kempanator/amq-scripts/blob/main/amqMegaCommands.user.js" target="_blank" rel="noopener"><i class="fa fa-github" aria-hidden="true"></i> GitHub</a>
@@ -6923,14 +6966,14 @@ function commandWindowTemplate() {
                                 </div>
                             </div>
                             <div class="mcSettingsColumns mcInfoColumns">
-                                <section class="mcSettingsPanel">
+                                <div class="mcSettingsPanel">
                                     <h4><i class="fa fa-fw fa-cog" aria-hidden="true"></i> Configuration</h4>
                                     <div class="mcInfoFields">
                                         <label>Command prefix <input id="mcCommandPrefixInput" type="text" class="form-control input-sm" maxlength="2"></label>
                                         <label>MAL Client ID <input id="mcMalClientIdInput" type="text" class="form-control input-sm" placeholder="Client ID" autocomplete="off"></label>
                                     </div>
-                                </section>
-                                <section class="mcSettingsPanel mcInfoOptions">
+                                </div>
+                                <div class="mcSettingsPanel mcInfoOptions">
                                     <h4><i class="fa fa-fw fa-sliders" aria-hidden="true"></i> Preferences</h4>
                                     <label data-content="Show command suggestions and usage when you type the command prefix in Game or Nexus chat.">
                                         Chat command picker
@@ -6948,7 +6991,7 @@ function commandWindowTemplate() {
                                         Open self DM
                                         <input type="checkbox" id="mcSelfDMCheckbox">
                                     </label>
-                                </section>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -7151,7 +7194,7 @@ function clearStoragePreview() {
 function activeTabTemplate() {
     return /*html*/`
         <div class="mcSettingsStack">
-            <section class="mcSettingsPanel">
+            <div class="mcSettingsPanel">
                 <h4><i class="fa fa-fw fa-users" aria-hidden="true"></i> Lobby</h4>
                 ${activeControlRow("autoReady", "Auto Ready")}
                 ${activeControlRow("autoStart", "Auto Start", /*html*/`
@@ -7179,8 +7222,8 @@ function activeTabTemplate() {
                     </label>
                 `)}
                 ${activeControlRow("autoHost", "Auto Host", activePlayerField("mcAutoHostInput"))}
-            </section>
-            <section class="mcSettingsPanel">
+            </div>
+            <div class="mcSettingsPanel">
                 <h4><i class="fa fa-fw fa-volume-up" aria-hidden="true"></i> Playback</h4>
                 ${activeControlRow("autoMute", "Auto Mute", /*html*/`
                     <label class="mcActiveField" for="mcAutoMuteSelect">
@@ -7195,15 +7238,15 @@ function activeTabTemplate() {
                     </label>
                     <label class="mcActiveField" for="mcAutoMuteTimeInput">
                         Timing (s)
-                        <input id="mcAutoMuteTimeInput" type="text" class="form-control input-sm" placeholder="5">
+                        <input id="mcAutoMuteTimeInput" type="text" class="form-control input-sm" placeholder="0">
                     </label>
                 `)}
                 ${activeControlRow("muteSubmit", "Mute Submit")}
                 ${activeControlRow("muteReplay", "Mute Replay")}
                 ${activeControlRow("continueSample", "Continue Sample")}
                 ${activeControlRow("loopVideo", "Loop Video")}
-            </section>
-            <section class="mcSettingsPanel">
+            </div>
+            <div class="mcSettingsPanel">
                 <h4><i class="fa fa-fw fa-sliders" aria-hidden="true"></i> Other</h4>
                 ${activeControlRow("autoStatus", "Auto Status", /*html*/`
                     <label class="mcActiveField" for="mcAutoStatusSelect">
@@ -7217,9 +7260,9 @@ function activeTabTemplate() {
                 `)}
                 ${activeControlRow("noAfkKick", "No AFK Kick")}
                 ${activeControlRow("animatedAvatars", "Animated Avatars")}
-            </section>
+            </div>
         </div>
-        <section class="mcSettingsPanel">
+        <div class="mcSettingsPanel">
             <h4><i class="fa fa-fw fa-music" aria-hidden="true"></i> Quiz</h4>
             ${activeControlRow("autoKey", "Auto Key")}
             ${activeControlRow("autoThrow", "Auto Throw", /*html*/`
@@ -7232,7 +7275,7 @@ function activeTabTemplate() {
                 </label>
                 <label class="mcActiveField" for="mcAutoThrowTimeInput">
                     Delay (s)
-                    <input id="mcAutoThrowTimeInput" type="text" class="form-control input-sm" placeholder="5">
+                    <input id="mcAutoThrowTimeInput" type="text" class="form-control input-sm" placeholder="0">
                 </label>
                 <label class="mcActiveField mcActiveWideField" for="mcAutoThrowTextInput">
                     Answer
@@ -7252,7 +7295,7 @@ function activeTabTemplate() {
                 </label>
                 <label class="mcActiveField" for="mcAutoVoteSkipTimeInput">
                     Delay (s)
-                    <input id="mcAutoVoteSkipTimeInput" type="text" class="form-control input-sm" placeholder="5">
+                    <input id="mcAutoVoteSkipTimeInput" type="text" class="form-control input-sm" placeholder="0">
                 </label>
             `)}
             ${activeControlRow("autoVoteLobby", "Auto Vote Lobby")}
@@ -7268,7 +7311,7 @@ function activeTabTemplate() {
             `)}
             ${activeControlRow("printLoot", "Print Loot")}
             ${activeControlRow("dropdown", "Drop Down")}
-        </section>
+        </div>
     `;
 }
 
@@ -7691,7 +7734,7 @@ function buildHotkeyTab() {
     }
 
     function group(title, icon, actions) {
-        const $panel = $("<section>", { class: "mcSettingsPanel" });
+        const $panel = $("<div>", { class: "mcSettingsPanel" });
         $("<h4>").append($("<i>", { class: "fa fa-fw fa-" + icon, "aria-hidden": "true" }), title).appendTo($panel);
         const $body = $("<tbody>").appendTo($("<table>").appendTo($panel));
         for (const action of actions) $body.append(rows.get(action));
@@ -8572,6 +8615,14 @@ function checkAutoReady() {
     }
 }
 
+// Route manual toggles and explicit Auto Pause requests to the current quiz
+function requestQuizPause(paused) {
+    if (quiz.cslActive) return quiz.cslControls.pause(paused);
+    const shouldPause = paused ?? !quiz.pauseButton.pauseOn;
+    socket.sendCommand({ type: "quiz", command: shouldPause ? "quiz pause" : "quiz unpause" });
+    return true;
+}
+
 // Pause the quiz when a player leaves or disconnects
 function checkAutoPause(change) {
     if (!autoPause || !quiz.inQuiz || quiz.pauseButton.pauseOn || change.kicked) return;
@@ -8588,7 +8639,7 @@ function checkAutoPause(change) {
     ) {
         return;
     }
-    socket.sendCommand({ type: "quiz", command: "quiz pause" });
+    if (!requestQuizPause(true)) return;
     sendSystemMessage(`paused: ${name} ${change.disconnect ? "disconnected" : "left"}`);
 }
 
@@ -8685,6 +8736,15 @@ function joinRanked(type) {
     }
 }
 
+// Reenter the real lobby as a spectator so CSL can restore a returning participant
+function getCslReconnectDestination(type) {
+    if (quiz.isHost || isSoloMode()) {
+        sendSystemMessage("Return to the lobby before reconnecting as the CSL host.");
+        return;
+    }
+    return { type, id: lobby.gameId, password: hostModal.$passwordInput.val() };
+}
+
 // Input number of milliseconds of delay, leave and rejoin the room you were in
 async function rejoinRoom(time) {
     if (
@@ -8697,11 +8757,12 @@ async function rejoinRoom(time) {
     const previous = rejoinOperation;
     let destination = previous?.destination;
     if (!destination) {
-        if (isSoloMode()) destination = { type: "solo" };
+        if (quiz.cslActive) destination = getCslReconnectDestination("quiz");
+        else if (isSoloMode()) destination = { type: "solo" };
         else if (isQuizOfTheDay()) destination = { type: "ranked", rankedType: hostModal.$roomName.val().includes("Novice") ? "NOVICE" : "EXPERT" };
         else if (lobby.inLobby) destination = { type: "lobby", id: lobby.gameId, password: hostModal.$passwordInput.val(), spectator: lobby.isSpectator };
         else if (quiz.inQuiz || battleRoyal.inView) destination = { type: "quiz", password: hostModal.$passwordInput.val() };
-        else return;
+        if (!destination) return;
     }
     cancelRejoin();
     const operation = { destination, departed: previous?.departed || false, expectedView: previous?.expectedView, timers: new Map() };
@@ -8709,7 +8770,7 @@ async function rejoinRoom(time) {
     try {
         if (!await waitForRejoin(operation, 1)) return;
         if (!operation.departed) {
-            if (destination.type === "quiz") {
+            if (destination.type === "quiz" && destination.id === undefined) {
                 destination.inviteRequest ||= requestOwnGameInvite();
                 const data = await destination.inviteRequest;
                 if (rejoinOperation !== operation) return;
@@ -8756,7 +8817,11 @@ async function relog() {
     cancelRejoin();
     cancelAutoStart();
     let destination = {};
-    if (isSoloMode()) {
+    if (quiz.cslActive) {
+        destination = getCslReconnectDestination("multiplayer");
+        if (!destination) return;
+    }
+    else if (isSoloMode()) {
         const rejoin = quiz.inQuiz || (battleRoyal.inView && !battleRoyal.isSpectator);
         destination = { type: "solo", rejoin, settings: hostModal.getSettings(true) };
     }
@@ -9879,7 +9944,7 @@ function bindQuizListeners() {
             quiz.answerInput.setNewAnswer(data.answer);
             quiz.answerInput.typingInput.$input.val(currentText);
         }
-        if (autoVoteSkip === "valid" && !quiz.skipController._toggled && data.answer.length > 1
+        if (autoVoteSkip === "valid" && !quiz.skipController._toggled && data.answer.length > 2
             && getAnimeAutocompleteIndex().lowerNameSet.has(data.answer.toLowerCase())) {
             quiz.skipClicked();
         }
@@ -10118,11 +10183,9 @@ function bindQuizUiEvents() {
     // Monitor the answer input box
     $("#qpAnswerInput").on("input", (event) => {
         if (autoKey) {
-            socket.sendCommand({
-                type: "quiz",
-                command: "quiz answer",
-                data: { answer: event.target.value || " " }
-            });
+            const answer = event.target.value || " ";
+            if (quiz.cslActive) quiz.cslControls.updateAnswer(answer);
+            else socket.sendCommand({ type: "quiz", command: "quiz answer", data: { answer } });
             if (autoShareAnswer && !isQuizOfTheDay()) {
                 sendMessage(event.target.value, "chat");
             }
@@ -11065,7 +11128,7 @@ function applyStyles() {
             gap: 4px;
         }
         #mcAlertsTable thead {
-            background: rgba(0, 0, 0, 0.18);
+            background: var(--mcPanelHeader);
         }
         #mcAlertsTable thead th:not(:first-child) {
             width: 16%;
@@ -11096,7 +11159,6 @@ function applyStyles() {
             height: 17px;
             margin: 0;
             accent-color: var(--accentColor, #337ab7);
-            color-scheme: dark;
             cursor: pointer;
         }
         .mcAlertUnavailable {
@@ -11137,6 +11199,9 @@ function applyStyles() {
         #mcSettingsModal :is(.modal-header, #mcTabContainer, .modal-footer) {
             flex-shrink: 0;
         }
+        #mcSettingsModal .modal-body, #mcSettingsModal .modal-footer {
+            padding: 12px;
+        }
         #mcSettingsModal .modal-body {
             min-height: 0;
             overflow-y: auto;
@@ -11147,7 +11212,6 @@ function applyStyles() {
             }
         }
         #mcSettingsModal .tabSection {
-            margin: 10px 0;
             color: var(--textColor, #e6e6e6);
         }
         #mcSettingsModal .tabSection, .mcSettingsStack, .mcSettingsColumns {
@@ -11156,8 +11220,30 @@ function applyStyles() {
             gap: 12px;
         }
         .mcSettingsColumns {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
             align-items: start;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .mcSettingsPanel {
+            --mcPanelHeader: var(--primaryColor, #1b1b1b);
+            --mcPanelBackground: color-mix(in srgb, var(--primaryColor), var(--secondaryColor));
+            min-width: 0;
+            overflow: hidden;
+            background: var(--mcPanelBackground, #333333);
+            border-radius: 4px;
+        }
+        .mcSettingsPanel > h4 {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin: 0;
+            padding: 9px 10px;
+            background: var(--mcPanelHeader);
+            font-size: 14px;
+            font-weight: 600;
+        }
+        .mcSettingsPanel > h4 > i {
+            opacity: 0.8;
         }
         .mcOrderEditors > .mcSettingsPanel {
             overflow: visible;
@@ -11168,7 +11254,7 @@ function applyStyles() {
             gap: 9px;
             padding: 7px 10px;
             border-radius: 4px 4px 0 0;
-            background: rgba(0, 0, 0, 0.18);
+            background: var(--mcPanelHeader);
         }
         .mcOrderToolbar h4 {
             margin: 0;
@@ -11320,25 +11406,6 @@ function applyStyles() {
         }
         .mcInfoColumns {
             align-items: stretch;
-        }
-        .mcSettingsPanel {
-            min-width: 0;
-            overflow: hidden;
-            background: var(--primaryColor, #303030);
-            border-radius: 4px;
-        }
-        .mcSettingsPanel > h4 {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin: 0;
-            padding: 9px 10px;
-            background: rgba(0, 0, 0, 0.18);
-            font-size: 14px;
-            font-weight: 600;
-        }
-        .mcSettingsPanel > h4 > i {
-            opacity: 0.8;
         }
         .mcInfoIdentity, .mcInfoLinks, .mcSettingsToolbar, .mcStorageActions {
             display: flex;
@@ -11513,7 +11580,7 @@ function applyStyles() {
             word-break: normal;
         }
         @media (max-width: 620px) {
-            .mcSettingsColumns, .mcStorageBrowser {
+            .mcStorageBrowser {
                 grid-template-columns: minmax(0, 1fr);
             }
             #mcStorageList {
