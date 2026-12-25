@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Custom Song List Game
 // @namespace    https://github.com/kempanator
-// @version      0.121
+// @version      0.122
 // @description  Play a simulated AMQ solo or multiplayer quiz with a custom song list
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -5214,6 +5214,7 @@ class CslSession {
         this.media = new Map();
         this.readiness = new Map();
         this.paused = false;
+        this.requestedPause = null;
     }
 
     // Identify the sole authority for transitions and scoring
@@ -5412,9 +5413,15 @@ class CslSession {
         }
     }
 
-    // Toggle the normal AMQ pause-between-songs behavior on the host
-    pause() {
-        if (this.isHost) this.publish(CSL_MESSAGE.PAUSE, { paused: !this.paused });
+    // Use the latest requested pause state while a host update is still queued
+    pause(paused) {
+        if (!this.isHost || this.phase === "stopping" || this.phase === "closed") return false;
+        const current = this.requestedPause ?? this.paused;
+        paused ??= !current;
+        if (paused === current) return false;
+        this.requestedPause = paused;
+        this.publish(CSL_MESSAGE.PAUSE, { paused });
+        return true;
     }
 
     // Announce host-controlled return to the server's still-existing lobby
@@ -6051,6 +6058,10 @@ class CslController {
     // Redirect native controls only while a custom quiz owns the presentation
     installNativeControls() {
         const controller = this;
+        quiz.cslControls = {
+            updateAnswer: answer => controller.submitAnswer(answer),
+            pause: paused => controller.session?.pause(paused)
+        };
         const playerLeft = quiz._playerLeaveListner.fire;
         // Translate changed server IDs only for AMQ's own fixed quiz roster listener
         quiz._playerLeaveListner.fire = function (data) {
@@ -6061,15 +6072,8 @@ class CslController {
         const submit = QuizTypeAnswerInputController.prototype.submitAnswer;
         // Redirect only custom-quiz submissions and preserve normal AMQ behavior
         QuizTypeAnswerInputController.prototype.submitAnswer = function (answer) {
-            const session = controller.session;
-            if (!session) return submit.apply(this, arguments);
-            const round = session.current;
-            round.answers.submit(answer).then(sent => {
-                if (!sent || controller.session !== session || session.current !== round) return;
-                this.skipController.highlight = true;
-                fireListener("quiz answer", { answer, success: true });
-                if (options.autoVoteSkipGuess) this.skipController.voteSkip();
-            }).catch(error => sendSystemMessage(error.message));
+            if (!controller.session) return submit.apply(this, arguments);
+            controller.submitAnswer(answer, this.skipController);
         };
         const skip = quiz.skipController.sendSkipVote;
         // Send phase-specific votes without polling AMQ's private toggle state
@@ -6119,6 +6123,23 @@ class CslController {
             event.preventDefault();
             this.session.pause();
         }, true);
+    }
+
+    // Give explicit submissions the normal skip behavior while keeping typing updates silent
+    async submitAnswer(answer, skipController) {
+        const session = this.session;
+        if (!session) return;
+        const round = session.current;
+        try {
+            const sent = await round.answers.submit(answer);
+            if (!sent || this.session !== session || session.current !== round) return;
+            if (skipController) skipController.highlight = true;
+            fireListener("quiz answer", { answer, success: true });
+            if (skipController && options.autoVoteSkipGuess) skipController.voteSkip();
+        }
+        catch (error) {
+            sendSystemMessage(error.message);
+        }
     }
 
     // Reject the most recently ended session only within its room and host
