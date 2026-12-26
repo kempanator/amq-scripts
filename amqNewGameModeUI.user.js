@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ New Game Mode UI
 // @namespace    https://github.com/kempanator
-// @version      0.37
+// @version      0.38
 // @description  Adds a user interface to new game mode to keep track of guesses
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -39,22 +39,18 @@ const hotkeyActions = {
     },
     statusPlus: {
         label: "Send + to Team Chat",
-        enabled: canSendChatHotkey,
         run: () => sendChatMessage("+", true)
     },
     statusTilde: {
         label: "Send ~ to Team Chat",
-        enabled: canSendChatHotkey,
         run: () => sendChatMessage("~", true)
     },
     statusMinus: {
         label: "Send - to Team Chat",
-        enabled: canSendChatHotkey,
         run: () => sendChatMessage("-", true)
     },
     sendTeamCounts: {
         label: "Send Current Team Counts",
-        enabled: event => canSendChatHotkey(event) && hasValidCounters(),
         run: () => sendTeamCounts(true)
     }
 };
@@ -337,12 +333,6 @@ function sendTeamCounts(teamChat) {
     const separator = teamMembers.some(member => member.halfPoints) ? " " : "";
     const counts = teamMembers.map(member => member.guesses);
     sendChatMessage(counts.join(separator), teamChat);
-}
-
-// Keep chat hotkeys from sending messages outside an active team game or while typing
-function canSendChatHotkey(event) {
-    if (event.repeat || !quiz.inQuiz || quiz.isSpectator || !teamMembers.length) return false;
-    return !event.target.isContentEditable && !event.target.closest?.("input, textarea, select");
 }
 
 // Use the same chat command for status signals and automatic counts
@@ -769,11 +759,6 @@ class HotkeyController {
         return uppercase;
     }
 
-    // Match the status symbols by character on both the main keyboard and the numpad
-    static usesShiftModifier(key) {
-        return !["+", "~", "-"].includes(key);
-    }
-
     // Keep valid fields and silently replace invalid values with defaults
     static normalizeBinding(value, fallback = { key: "", ctrl: false, alt: false, shift: false }) {
         if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -789,7 +774,6 @@ class HotkeyController {
             }
             binding[field] = field === "key" ? HotkeyController.normalizeKey(savedValue) : savedValue;
         }
-        if (!HotkeyController.usesShiftModifier(binding.key)) binding.shift = false;
         return binding;
     }
 
@@ -873,14 +857,14 @@ class HotkeyController {
         if (this.recording || !this.isSupportedEvent(event)) return;
         const key = HotkeyController.normalizeKey(event.key);
 
-        // Run every matching action whose context allows it
+        // All matches intentionally run, including while typing and on repeated keydowns
         for (const [action, definition] of this.entries) {
             const binding = this.bindings[action];
             if (!binding.key || binding.key !== key) continue;
             if (binding.ctrl !== event.ctrlKey) continue;
             if (binding.alt !== event.altKey) continue;
-            if (HotkeyController.usesShiftModifier(key) && binding.shift !== event.shiftKey) continue;
-            if (definition.enabled && !definition.enabled(event)) continue;
+            if (binding.shift !== event.shiftKey) continue;
+            if (definition.enabled && !definition.enabled()) continue;
 
             event.preventDefault();
             definition.run();
@@ -933,12 +917,12 @@ class HotkeyController {
         }
         if (!this.isSupportedEvent(event)) return;
 
-        this.commitBinding(this.recording.action, HotkeyController.normalizeBinding({
-            key: event.key,
+        this.commitBinding(this.recording.action, {
+            key: HotkeyController.normalizeKey(event.key),
             ctrl: event.ctrlKey,
             alt: event.altKey,
             shift: event.shiftKey
-        }));
+        });
     };
 
     startRecording(action) {
@@ -1252,15 +1236,12 @@ function applyStyles() {
         }
     `;
     let style = document.getElementById("newGameModeUIStyle");
-    if (style) {
-        style.textContent = css.trim();
-    }
-    else {
+    if (!style) {
         style = document.createElement("style");
         style.id = "newGameModeUIStyle";
-        style.textContent = css.trim();
         document.head.appendChild(style);
     }
+    style.textContent = css.trim();
 }
 
 startScript();
