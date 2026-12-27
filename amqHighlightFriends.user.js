@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Highlight Friends
 // @namespace    https://github.com/kempanator
-// @version      2.8
+// @version      2.9
 // @description  Apply colors to player names and add an answer summary table
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -64,7 +64,6 @@ let summaryColumns;
 let customColors;
 let customColorGroupIndex = new Map();
 let hotkeyController;
-let colorStyleElement;
 let colorRefreshTimeoutId = null;
 let customColorDraft = null;
 
@@ -439,7 +438,7 @@ function createGraphicsSettings() {
             <div id="hfCustomColorsTab" class="tab clickAble" data-tab="hfCustomColors"><h5>Custom colors</h5></div>
             <div id="hfSummaryTab" class="tab clickAble" data-tab="hfSummary"><h5>Summary</h5></div>
             <div id="hfHotkeysTab" class="tab clickAble" data-tab="hfHotkeys"><h5>Hotkeys</h5></div>
-            <div id="hfInfoTab" class="tab clickAble right" data-tab="hfInfo">
+            <div id="hfInfoTab" class="tab clickAble right" data-tab="hfInfo" title="Script info">
                 <h5><i class="fa fa-info-circle" aria-hidden="true"></i></h5>
             </div>
         </div>
@@ -1031,7 +1030,7 @@ function commitCustomColorChanges() {
 // Save visual edits and notify scripts that use the shared palette
 function commitColorStyleChanges() {
     saveSettings();
-    updateHighlightStyles();
+    applyStyles();
     window.dispatchEvent(new Event("amq:highlight-friends-changed"));
 }
 
@@ -1409,15 +1408,22 @@ class HotkeyController {
         this.editors.clear();
     }
 
-    setBindings(value) {
+    // Prepare bindings for a backup restore without changing live settings
+    normalizeImportedBindings(value) {
         const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-        this.stopRecording();
-
-        for (const [action] of this.entries) {
-            this.bindings[action] = Object.hasOwn(imported, action)
+        const bindings = {};
+        for (const [action, fallback] of Object.entries(this.defaults)) {
+            bindings[action] = Object.hasOwn(imported, action)
                 ? HotkeyController.normalizeBinding(imported[action])
-                : { ...this.defaults[action] };
+                : { ...fallback };
         }
+        return bindings;
+    }
+
+    setBindings(value) {
+        const bindings = this.normalizeImportedBindings(value);
+        this.stopRecording();
+        Object.assign(this.bindings, bindings);
         this.refreshEditors();
     }
 
@@ -1692,11 +1698,9 @@ function saveSettings() {
     localStorage.setItem("highlightFriendsSettings", JSON.stringify(getSettingsData()));
 }
 
-// Install layout once using AMQ tabs, checkboxes, and Bootstrap form controls
+// Apply the layout and current highlight colors in one stylesheet
 function applyStyles() {
-    const style = document.createElement("style");
-    style.id = "highlightFriendsStyle";
-    style.textContent = /*css*/`
+    const css = /*css*/`
         #hfSummaryButton {
             display: inline-flex;
             align-items: center;
@@ -1714,6 +1718,10 @@ function applyStyles() {
         }
         #hfSummaryButton .qpMenuItem {
             margin-top: 0;
+        }
+        :where(#hfSummaryWindow, #hfSummaryWindow *) {
+            scrollbar-color: color-mix(in srgb, currentColor 35%, transparent) transparent;
+            scrollbar-width: thin;
         }
         #hfSummaryWindow .modal-header {
             display: flex;
@@ -1799,8 +1807,22 @@ function applyStyles() {
             margin: 0;
             padding: 5px 0 0;
         }
-        #hfSettings #hfInfoTab {
+        #hfInfoTab {
             width: 45px;
+        }
+        @media (max-width: 680px) {
+            #hfSettingsTabs {
+                display: flex;
+                flex-wrap: wrap;
+                min-width: 0;
+                height: auto;
+            }
+            #hfSettingsTabs > .tab {
+                height: 27px;
+            }
+            #hfInfoTab {
+                margin-left: auto;
+            }
         }
         #hfSettings .tabSection {
             padding-top: 5px;
@@ -1975,16 +1997,19 @@ function applyStyles() {
         #hfHotkeyTable button.hk-input.unset {
             color: gray;
         }
+        ${createHighlightColorStyles()}
     `;
-    document.head.appendChild(style);
-    colorStyleElement = document.createElement("style");
-    colorStyleElement.id = "highlightFriendsStyle";
-    document.head.appendChild(colorStyleElement);
-    updateHighlightStyles();
+    let style = document.getElementById("highlightFriendsStyle");
+    if (!style) {
+        style = document.createElement("style");
+        style.id = "highlightFriendsStyle";
+        document.head.appendChild(style);
+    }
+    style.textContent = css.trim();
 }
 
-// Rebuild only rules affected by highlight preferences or custom groups
-function updateHighlightStyles() {
+// Build color rules from the current highlight preferences and custom groups
+function createHighlightColorStyles() {
     const rules = [];
     const systemColors = [
         { enabled: smColorJoin, className: "hfChatJoin", color: smColorJoinColor },
@@ -2008,7 +2033,7 @@ function updateHighlightStyles() {
         if (!group.enabled) return;
         rules.push(createPlayerColorRules(`[data-hf-color-group="${index}"]`, group.color, group.shadow));
     });
-    colorStyleElement.textContent = rules.join("\n");
+    return rules.join("\n");
 }
 
 // Generate one set of selectors for both relationship and custom palettes
