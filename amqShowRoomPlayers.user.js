@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Show Room Players
 // @namespace    https://github.com/kempanator
-// @version      0.37
+// @version      0.38
 // @description  Adds extra functionality to room tiles
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -26,6 +26,7 @@ if (typeof Listener === "undefined") return;
 let showPlayerColors;
 let showCustomColors;
 let showPlayerLevels;
+let playerListOrder;
 let playerListMaxHeight;
 let customColorGroupIndex = new Map();
 
@@ -52,6 +53,7 @@ function initializeState() {
     showPlayerColors = settings.showPlayerColors;
     showCustomColors = settings.showCustomColors;
     showPlayerLevels = settings.showPlayerLevels;
+    playerListOrder = settings.playerListOrder;
     playerListMaxHeight = settings.playerListMaxHeight;
 }
 
@@ -67,7 +69,7 @@ function installHooks() {
         }
         this.updateFriendInfo();
     };
-    // Override player list build for count headers, localeCompare sort, colors, optional levels
+    // Override player list build for count headers, custom ordering, colors, and optional levels
     RoomTile.prototype.buildPlayerList = function (list, $container) {
         const $header = $container.prev(".rbrPlayerListHeader");
         const isSpectators = $container.is(this.$spectatorList);
@@ -89,7 +91,7 @@ function installHooks() {
                 .text(`${list.length} ${label}`);
         }
 
-        list.sort((a, b) => a.name.localeCompare(b.name)).forEach(({ name, level }) => {
+        getOrderedRoomPlayers(list).forEach(({ name, level }) => {
             const $entry = $(format(this.PLAYER_ROW_TEMPLATE, name, level));
             applyPlayerColors($entry, name);
 
@@ -172,6 +174,27 @@ function installHooks() {
     };
 }
 
+// Sort a copy so changing the display order preserves the room's original roster order
+function getOrderedRoomPlayers(list) {
+    if (playerListOrder === "default") {
+        return list.toSorted((a, b) => getDefaultPlayerPriority(a.name) - getDefaultPlayerPriority(b.name));
+    }
+    return list.toSorted((a, b) => {
+        if (playerListOrder === "level") {
+            const levelDifference = (b.level ?? -1) - (a.level ?? -1);
+            if (levelDifference) return levelDifference;
+        }
+        return a.name.localeCompare(b.name);
+    });
+}
+
+// Match AMQ's native grouping while preserving roster order within each group
+function getDefaultPlayerPriority(name) {
+    const friendPriority = socialTab.isFriend(name) ? 0 : 2;
+    const blockedPriority = socialTab.isBlocked(name) ? 0 : 1;
+    return friendPriority + blockedPriority;
+}
+
 // Build the script UI and bind its events
 function setup() {
     createGraphicsSettings();
@@ -236,6 +259,14 @@ function createGraphicsSettings() {
             <label for="srpShowPlayerLevelsCheckbox">Show player levels</label>
         </div>
         <div class="srpSettingsRow">
+            <label for="srpPlayerListOrderSelect">Player list order</label>
+            <select id="srpPlayerListOrderSelect" class="form-control input-sm">
+                <option value="default">Default</option>
+                <option value="alphabetical">Alphabetical</option>
+                <option value="level">Level</option>
+            </select>
+        </div>
+        <div class="srpSettingsRow">
             <label for="srpPlayerListMaxHeightInput">Player list max height (px)</label>
             <input id="srpPlayerListMaxHeightInput" class="form-control" type="number" min="1" step="1">
         </div>
@@ -263,13 +294,18 @@ function createGraphicsSettingsSection(prefix, title) {
     return $content;
 }
 
-// Save valid changes and refresh room tile styles
+// Save valid changes and refresh the affected room list UI
 function bindSettingsControls() {
     const $settings = $("#srpSettings");
     $settings.find("#srpShowPlayerLevelsCheckbox").on("change", function () {
         showPlayerLevels = this.checked;
         saveSettings();
         applyStyles();
+    });
+    $settings.find("#srpPlayerListOrderSelect").on("change", function () {
+        playerListOrder = this.value;
+        saveSettings();
+        refreshRoomPlayerLists();
     });
     $settings.find("#srpPlayerListMaxHeightInput").on("change", function () {
         const value = this.valueAsNumber;
@@ -283,10 +319,20 @@ function bindSettingsControls() {
     });
 }
 
+// Rebuild existing popovers and let unopened ones build on demand
+function refreshRoomPlayerLists() {
+    for (const room of Object.values(roomBrowser.activeRooms)) {
+        if (room.playerListBuildPending) continue;
+        room.playerListBuildPending = true;
+        room.buildPlayerAndSpectatorList();
+    }
+}
+
 // Reflect the current room list preferences in their controls
 function updateSettingsControls() {
     const $settings = $("#srpSettings");
     $settings.find("#srpShowPlayerLevelsCheckbox").prop("checked", showPlayerLevels);
+    $settings.find("#srpPlayerListOrderSelect").val(playerListOrder);
     $settings.find("#srpPlayerListMaxHeightInput").val(playerListMaxHeight);
 }
 
@@ -309,6 +355,7 @@ function loadSettings() {
         showPlayerColors: true,
         showCustomColors: true,
         showPlayerLevels: true,
+        playerListOrder: "alphabetical",
         playerListMaxHeight: 300
     };
     const savedSettings = readStorageObject("showRoomPlayers");
@@ -321,6 +368,9 @@ function loadSettings() {
     }
     if (typeof savedSettings.showPlayerLevels === "boolean") {
         settings.showPlayerLevels = savedSettings.showPlayerLevels;
+    }
+    if (["default", "alphabetical", "level"].includes(savedSettings.playerListOrder)) {
+        settings.playerListOrder = savedSettings.playerListOrder;
     }
     if (Number.isInteger(savedSettings.playerListMaxHeight) && savedSettings.playerListMaxHeight > 0) {
         settings.playerListMaxHeight = savedSettings.playerListMaxHeight;
@@ -372,6 +422,7 @@ function saveSettings() {
         showPlayerColors,
         showCustomColors,
         showPlayerLevels,
+        playerListOrder,
         playerListMaxHeight
     }));
 }
@@ -462,6 +513,9 @@ function createBaseStyles() {
             height: 28px;
             padding: 2px 6px;
             color: black;
+        }
+        #srpPlayerListOrderSelect {
+            width: auto;
         }
         .rbRoom {
             overflow: visible;
