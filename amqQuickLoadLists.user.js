@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         AMQ Quick Load Lists
 // @namespace    https://github.com/kempanator
-// @version      0.31
-// @description  Adds a window for saving and quick loading anime lists
+// @version      0.32
+// @description  Save and load anime lists and AMQ custom list presets
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
 // @grant        none
 // @require      https://github.com/joske2865/AMQ-Scripts/raw/master/common/amqScriptInfo.js
-// @require      https://github.com/joske2865/AMQ-Scripts/raw/master/common/amqWindows.js
 // @downloadURL  https://github.com/kempanator/amq-scripts/raw/main/amqQuickLoadLists.user.js
 // @updateURL    https://github.com/kempanator/amq-scripts/raw/main/amqQuickLoadLists.user.js
 // ==/UserScript==
@@ -20,9 +19,10 @@ How to open the window:
 "use strict";
 if (typeof Listener === "undefined") return;
 
-let quickLoadListsWindow;
+let $modal;
+let loadingLibrary = false;
+let previewListId = null;
 let savedLists;
-let selectedColor;
 let autoUpdateOnLogin;  //current list in game settings, not this script
 let hotkeyController;
 let pendingListLoad = null;
@@ -31,8 +31,17 @@ let $editTable;
 
 const storageKey = "quickLoadLists";
 const listLoadTimeoutMs = 30000;
+const customModes = ["Disable", "Custom List", "Include", "Exclude"];
+const noChangeLabel = "No change";
+const modeHints = [
+    "Ignore the custom list",
+    "Use only the selected custom list",
+    "Add these shows to your imported list",
+    "Exclude these shows from song selection"
+];
 const listProviders = {
     anilist: {
+        name: "AniList",
         shortName: "ANI",
         commandType: "ANILIST",
         profileUrl: "https://anilist.co/user/",
@@ -41,6 +50,7 @@ const listProviders = {
         updateEvent: "aniListLastUpdate update"
     },
     myanimelist: {
+        name: "MyAnimeList",
         shortName: "MAL",
         commandType: "MAL",
         profileUrl: "https://myanimelist.net/profile/",
@@ -49,6 +59,7 @@ const listProviders = {
         updateEvent: "malLastUpdate update"
     },
     kitsu: {
+        name: "Kitsu",
         shortName: "KIT",
         commandType: "KITSU",
         profileUrl: "https://kitsu.io/users/",
@@ -57,6 +68,7 @@ const listProviders = {
         updateEvent: "kitsuLastUpdate update"
     },
     animeoshi: {
+        name: "AnimeOshi",
         shortName: "OSH",
         commandType: "ANIME_OSHI",
         profileUrl: "https://animeoshi.com/profile/",
@@ -74,16 +86,23 @@ const listStatuses = {
 };
 const hotkeyActions = {
     qllWindow: {
-        label: "Open This Window",
+        label: "Open Quick Load Lists",
         defaultBinding: { key: "Q", ctrl: false, alt: true, shift: false },
         run: toggleWindow
     },
     animeListModal: {
-        label: "Open Anime List Modal",
+        label: "Open Anime List settings",
         run: openAnimeListSettings
     },
+    customLists: {
+        label: "Open AMQ Lists",
+        run: () => {
+            switchTab("qllCustom");
+            openModal();
+        }
+    },
     removeList: {
-        label: "Remove List",
+        label: "Clear active list",
         run: clearCurrentLists
     }
 };
@@ -108,7 +127,6 @@ function startScript() {
 function initializeState() {
     const settings = loadSettings();
     savedLists = settings.savedLists;
-    selectedColor = settings.selectedColor;
     autoUpdateOnLogin = settings.autoUpdateOnLogin;
     hotkeyController = new HotkeyController({
         actions: hotkeyActions,
@@ -117,27 +135,28 @@ function initializeState() {
     });
 }
 
-// Setup
+// Build the AMQ modal and connect the native list settings
 function setup() {
     cacheGameControls();
-    createWindow();
+    applyStyles();
+    createSettingsModal();
     createGameSettingsControls();
-    bindWindowControls();
+    bindModalControls();
     bindGameListeners();
     bindAnimeListInputs();
+    bindCustomListControls();
+    bindEditRowDragEvents();
     hotkeyController.renderTable(document.querySelector("#qllHotkeyTable tbody"));
     hotkeyController.start();
     updateSettingsControls();
     renderSavedLists();
     renderEditTable();
     switchTab("qllUse");
-    applyStyles();
-    applySelectedColor();
     if (autoUpdateOnLogin) updateCurrentList();
     registerScriptInfo();
 }
 
-// Cache native controls only after AMQ has initialized them
+// Cache native controls after AMQ has initialized them
 function cacheGameControls() {
     for (const provider of Object.values(listProviders)) {
         provider.$username = $(provider.usernameSelector);
@@ -148,204 +167,645 @@ function cacheGameControls() {
     }
 }
 
-// Create the window layout separately from its handlers
-function createWindow() {
-    quickLoadListsWindow = new AMQWindow({
-        id: "quickLoadListsWindow",
-        title: "Quick Load Lists",
-        width: 740,
-        height: 350,
-        minWidth: 0,
-        minHeight: 0,
-        zIndex: 1010,
-        resizable: true,
-        draggable: true
-    });
-    quickLoadListsWindow.addPanel({
-        id: "quickLoadListsPanel",
-        width: 1.0,
-        height: "100%",
-        scrollable: { x: false, y: true }
-    });
-    quickLoadListsWindow.window.find(".modal-header").html(/*html*/`
-        <div class="qllHeaderRow">
-            <h2>Quick Load Lists</h2>
-            <div class="qllHeaderActions">
-                <button type="button" class="qllHeaderButton qllClearButton" data-action="clear"
-                    data-content="Clear current list">
-                    <i class="fa fa-trash" aria-hidden="true"></i>
-                </button>
-                <button type="button" class="qllHeaderButton" data-action="open-settings"
-                    data-content="Show anime list settings">
-                    <i class="fa fa-list-alt" aria-hidden="true"></i>
-                </button>
-                <button type="button" class="qllHeaderButton qllCloseButton" data-action="close">
-                    <i class="fa fa-times" aria-hidden="true"></i>
-                </button>
+// Keep the editor mounted so switching tabs preserves unsaved changes
+function createSettingsModal() {
+    $modal = $(/*html*/`
+        <div class="modal fade tab-modal" id="qllSettingsModal" tabindex="-1" role="dialog">
+            <div class="modal-dialog" role="document">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <button type="button" class="close" data-dismiss="modal">×</button>
+                        <h4 class="modal-title">Quick Load Lists</h4>
+                    </div>
+                    <div id="qllTabContainer" class="tabContainer">
+                        <div class="tab clickAble" data-tab="qllUse">
+                            <h5>Use</h5>
+                        </div>
+                        <div class="tab clickAble" data-tab="qllEdit">
+                            <h5>Edit</h5>
+                        </div>
+                        <div class="tab clickAble" data-tab="qllCustom">
+                            <h5>AMQ Lists</h5>
+                        </div>
+                        <div class="tab clickAble" data-tab="qllSettings">
+                            <h5>Settings</h5>
+                        </div>
+                        <div id="qllInfoTab" class="tab clickAble right" data-tab="qllInfo" title="Script info">
+                            <h5><i class="fa fa-info-circle" aria-hidden="true"></i></h5>
+                        </div>
+                    </div>
+                    <div class="modal-body">
+                        ${useTabMarkup()}
+                        ${editTabMarkup()}
+                        ${customTabMarkup()}
+                        ${settingsTabMarkup()}
+                        ${infoTabMarkup()}
+                    </div>
+                    <div class="modal-footer">
+                        <div id="qllCurrent"></div>
+                        <button type="button" class="btn btn-default btn-sm" id="qllNativeSettings" title="Open the Anime List tab in AMQ settings">
+                            <i class="fa fa-cog" aria-hidden="true"></i> AMQ Anime List
+                        </button>
+                        <button type="button" class="btn btn-danger btn-sm" id="qllClear" title="Clear active list">
+                            <i class="fa fa-trash" aria-hidden="true"></i> Clear
+                        </button>
+                    </div>
+                </div>
             </div>
         </div>
-        <nav id="qllTabContainer" class="tabContainer">
-            <button type="button" id="qllUseTab" class="tab clickAble" data-tab="qllUse"><span>Use</span></button>
-            <button type="button" id="qllEditTab" class="tab clickAble" data-tab="qllEdit"><span>Edit</span></button>
-            <button type="button" id="qllSettingsTab" class="tab clickAble" data-tab="qllSettings"><span>Settings</span></button>
-        </nav>
-    `);
-    quickLoadListsWindow.panels[0].panel.append(/*html*/`
-        <div id="qllUseContainer" class="tabSection" data-tab="qllUse">
-            <table id="qllTable">
-                <thead>
-                    <tr>
-                        <th scope="col" class="username">Username</th>
-                        <th scope="col" class="type">List</th>
-                        <th scope="col" class="status">Status</th>
-                        <th scope="col" class="comment">Comment</th>
-                    </tr>
-                </thead>
-                <tbody></tbody>
-            </table>
-        </div>
-        <div id="qllEditContainer" class="tabSection" data-tab="qllEdit">
-            <div class="qllEditorToolbar">
-                <button type="button" class="btn btn-success" data-action="save-lists">Save</button>
-                <button type="button" class="btn btn-default" data-action="add-list">
-                    <i class="fa fa-plus" aria-hidden="true"></i>
-                </button>
-            </div>
-            <div id="qllEditTable"></div>
-        </div>
-        <div id="qllSettingsContainer" class="tabSection" data-tab="qllSettings">
-            <table id="qllHotkeyTable">
-                <thead><tr><th scope="col">Action</th><th scope="col">Keybind</th></tr></thead>
-                <tbody></tbody>
-            </table>
-            <div class="qllSettingsRow">
-                <label class="qllCheckboxLabel">
-                    <input id="qllAutoUpdateOnLogin" type="checkbox">
-                    Auto update current list on log in
-                </label>
-            </div>
-            <div class="qllSettingsRow">
-                <label for="qllSelectedColor">Selected Color:</label>
-                <input id="qllSelectedColor" type="color">
-            </div>
-            <div class="qllSettingsRow">
-                <button type="button" class="btn btn-default" data-action="import">Import</button>
-                <button type="button" class="btn btn-default" data-action="export">Export</button>
-                <input id="qllImportFile" type="file" accept=".json" hidden>
-            </div>
-        </div>
-    `);
-    $listBody = quickLoadListsWindow.window.find("#qllTable tbody");
-    $editTable = quickLoadListsWindow.window.find("#qllEditTable");
-    addHoverHelp(quickLoadListsWindow.window.find(".qllHeaderButton[data-content]"));
+    `).appendTo("#gameContainer");
+    $listBody = $("#qllTable tbody");
+    $editTable = $("#qllEditTable");
 }
 
-// Show hints on hover and dismiss them before a click can act on the UI
-function addHoverHelp($controls, options = {}) {
-    return $controls.popover({
-        placement: "bottom",
-        container: "#gameContainer",
-        animation: false,
-        ...options,
-        trigger: "hover"
-    }).each(function () {
-        const $control = $(this);
-        // Use Bootstrap's hover exit to cancel any delayed show as well.
-        const dismiss = () => $control.triggerHandler("mouseleave.popover");
-        $control.on("mouseenter.amqHoverHelp", () => {
-            $control.attr("data-amq-hover-help-active", "");
-            document.addEventListener("click", dismiss, true);
-        });
-        $control.on("hide.bs.popover.amqHoverHelp", () => {
-            $control.removeAttr("data-amq-hover-help-active");
-            document.removeEventListener("click", dismiss, true);
-        });
-    });
+// Separate the saved provider table from AMQ's live custom list controls
+function useTabMarkup() {
+    return /*html*/`
+        <div class="tabSection" data-tab="qllUse">
+            <div class="qllSettingsPanel qllTablePanel">
+                <table id="qllTable">
+                    <thead>
+                        <tr>
+                            <th>Username</th>
+                            <th>List</th>
+                            <th>Status</th>
+                            <th>Comment</th>
+                            <th>AMQ preset</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+                <div id="qllEmpty" class="qllEmpty">
+                    <button type="button" class="qllFlat" id="qllFirstList">+ Add a saved list</button>
+                </div>
+            </div>
+            <div class="qllSettingsPanel">
+                <h4>
+                    AMQ Custom List
+                    <button type="button" class="qllFlat qllRight" id="qllManage">
+                        Manage <i class="fa fa-chevron-right" aria-hidden="true"></i>
+                    </button>
+                </h4>
+                <div class="qllLine" id="qllCustomControls">
+                    <select id="qllActiveCustom" title="Active AMQ custom list"></select>
+                    <div id="qllModes" class="qllModeButtons"></div>
+                </div>
+            </div>
+        </div>
+    `;
 }
 
-// Dismiss active hints before their container is hidden
-function hideHoverHelp($container) {
-    $container.find("[data-amq-hover-help-active]").each(function () {
-        $(this).triggerHandler("mouseleave.popover");
-    });
+// Keep list changes in the draft until Save is clicked
+function editTabMarkup() {
+    return /*html*/`
+        <div class="tabSection" data-tab="qllEdit">
+            <div class="qllSettingsPanel">
+                <h4>
+                    Saved lists
+                    <button type="button" class="qllFlat qllRight" id="qllAdd">
+                        <i class="fa fa-plus" aria-hidden="true"></i> Add list
+                    </button>
+                </h4>
+                <div id="qllEditTable"></div>
+            </div>
+            <div class="qllActions">
+                <button type="button" class="btn btn-default btn-sm" id="qllCancel">Cancel</button>
+                <button type="button" class="btn btn-primary btn-sm" id="qllSave">Save changes</button>
+            </div>
+        </div>
+    `;
 }
 
-// Add the existing open and clear actions to AMQ's list settings
+// Management actions operate on the native Song Library rather than local presets
+function customTabMarkup() {
+    return /*html*/`
+        <div class="tabSection" data-tab="qllCustom">
+            <div class="qllSettingsPanel">
+                <h4>
+                    Song Library <small id="qllCustomCount"></small>
+                    <button type="button" class="qllFlat qllRight" id="qllImportCode">
+                        <i class="fa fa-upload" aria-hidden="true"></i> Import code
+                    </button>
+                    <button type="button" class="qllFlat" id="qllCreate">
+                        <i class="fa fa-plus" aria-hidden="true"></i> Create
+                    </button>
+                </h4>
+                <div id="qllCustomEmpty" class="qllEmpty">No AMQ custom lists</div>
+                <div id="qllCustomBrowser" hidden>
+                    <div id="qllCustomLists"></div>
+                    <div id="qllCustomPreview">
+                        <div class="qllPreviewTitle">
+                            <h3 id="qllPreviewName"></h3>
+                            <button type="button" class="qllFlat" data-custom="rename" title="Rename list">
+                                <i class="fa fa-pencil" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                        <div id="qllPreviewCount"></div>
+                        <div id="qllPreviewModes" class="qllModeButtons"></div>
+                        <div id="qllEntries"></div>
+                        <div class="qllPreviewActions">
+                            <button type="button" class="qllFlat" data-custom="share">
+                                <i class="fa fa-share-alt" aria-hidden="true"></i> Share code
+                            </button>
+                            <button type="button" class="qllFlat" data-custom="library" title="Open in Song Library">
+                                <i class="fa fa-external-link" aria-hidden="true"></i> Song Library
+                            </button>
+                            <button type="button" class="qllFlat qllRight qllTrash" data-custom="delete">
+                                <i class="fa fa-trash" aria-hidden="true"></i> Delete
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+// Place preferences and script backups beside the shared hotkey editor
+function settingsTabMarkup() {
+    return /*html*/`
+        <div class="tabSection" data-tab="qllSettings">
+            <div class="qllSettingsColumns">
+                <div class="qllSettingsPanel">
+                    <h4>General</h4>
+                    <label class="qllLine">
+                        <input id="qllAutoUpdateOnLogin" type="checkbox">
+                        Refresh current provider on login
+                    </label>
+                    <div class="qllLine">
+                        <button type="button" class="btn btn-default btn-sm" id="qllImport" title="Import saved lists and settings from a JSON backup">Import</button>
+                        <button type="button" class="btn btn-default btn-sm" id="qllExport" title="Download saved lists and settings as a JSON backup">Export</button>
+                        <input id="qllImportFile" type="file" accept=".json" hidden>
+                    </div>
+                </div>
+                <div class="qllSettingsPanel">
+                    <h4>Hotkeys</h4>
+                    <table id="qllHotkeyTable"><tbody></tbody></table>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+// Match the script identity and project links in Custom Song List Game
+function infoTabMarkup() {
+    const repo = "https://github.com/kempanator/amq-scripts";
+    return /*html*/`
+        <div class="tabSection" data-tab="qllInfo">
+            <div class="qllSettingsPanel qllInfoIdentity">
+                <i class="fa fa-list-ul" aria-hidden="true"></i>
+                <div>
+                    <div class="qllInfoTitle">Quick Load Lists</div>
+                    <div class="qllInfoMeta">By kempanator · v${GM_info.script.version}</div>
+                </div>
+                <div class="qllInfoLinks">
+                    <a target="_blank" rel="noopener" href="${repo}/blob/main/amqQuickLoadLists.user.js">
+                        <i class="fa fa-github" aria-hidden="true"></i> GitHub
+                    </a>
+                    <a target="_blank" rel="noopener" href="${repo}/raw/main/amqQuickLoadLists.user.js">
+                        <i class="fa fa-download" aria-hidden="true"></i> Install
+                    </a>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+// Open Quick Load Lists from the Anime List tab or the settings menu
 function createGameSettingsControls() {
-    const $controls = $(/*html*/`
-        <div id="qllGameSettingsControls">
-            <div class="qllGameSettingsTitle">Quick Load Lists Script</div>
-            <div class="qllGameSettingsActions">
-                <button type="button" class="btn btn-primary" data-action="open">Open</button>
-                <button type="button" class="btn btn-danger" data-action="clear">Clear</button>
-            </div>
-        </div>
-    `);
-    $controls.on("click", "button[data-action]", event => {
-        switch (event.currentTarget.dataset.action) {
-            case "open":
-                quickLoadListsWindow.open();
-                break;
-            case "clear":
-                clearCurrentLists();
-                break;
-        }
-    });
-    $("#settingsAnimeListContainer > div > .row > .col-xs-6:eq(1)").append($controls);
+    $("<button>", {
+        id: "qllOpenButton",
+        type: "button",
+        html: `Quick Load Lists Script <i class="fa fa-chevron-right" aria-hidden="true"></i>`
+    }).on("click", openModal).appendTo("#settingsAnimeListContainer");
     $("#optionListSettings").before(
-        $("<li>", { class: "clickAble", text: "Load Lists" })
-            .on("click", () => quickLoadListsWindow.open())
+        $("<li>", { class: "clickAble", text: "Load Lists" }).on("click", openModal)
     );
 }
 
-// Bind window actions once, including dynamically created list rows
-function bindWindowControls() {
-    const $root = quickLoadListsWindow.window;
-    $("#qllTabContainer").on("click", ".tab[data-tab]", event => {
-        switchTab(event.currentTarget.dataset.tab);
+// Finish the Bootstrap transition before showing another modal
+function afterClose($dialog, next) {
+    if ($dialog.hasClass("in")) {
+        $dialog.one("hidden.bs.modal", next).modal("hide");
+    }
+    else {
+        next();
+    }
+}
+
+// Open from the AMQ settings page without stacking two backdrops
+function openModal() {
+    afterClose($("#settingModal"), () => $modal.modal("show"));
+}
+
+// Toggle the helper without resetting the selected tab
+function toggleWindow() {
+    if ($modal.hasClass("in")) {
+        $modal.modal("hide");
+    }
+    else {
+        openModal();
+    }
+}
+
+// Open AMQ's native anime list settings
+function openAnimeListSettings() {
+    afterClose($modal, () => {
+        $("#settingModal").modal("show");
+        options.selectTab("settingsAnimeListContainer", $("#smAnimeListTab"));
     });
-    $root.on("click", "button[data-action]", event => {
-        switch (event.currentTarget.dataset.action) {
-            case "close":
-                closeWindow();
-                break;
-            case "open-settings":
-                openAnimeListSettings();
-                break;
-            case "clear":
-                clearCurrentLists();
-                break;
-            case "save-lists":
-                saveEditedLists();
-                break;
-            case "add-list":
-                $editTable.append(createEditRow(createEmptyList()));
-                break;
-            case "import":
-                $("#qllImportFile").trigger("click");
-                break;
-            case "export":
-                exportSettings();
-                break;
-        }
+}
+
+// Select a tab without rebuilding the rest of the modal
+function switchTab(tabKey) {
+    hotkeyController.cancelRecording();
+    $modal.find(".tab").removeClass("selected");
+    $modal.find(`.tab[data-tab="${tabKey}"]`).addClass("selected");
+    $modal.find(".tabSection").hide();
+    $modal.find(`.tabSection[data-tab="${tabKey}"]`).show();
+    $modal.find(".modal-body").scrollTop(0);
+    if (tabKey === "qllCustom" && $modal.is(":visible")) renderCustomLists();
+}
+
+// Bind once to static controls and delegate actions on saved rows
+function bindModalControls() {
+    $modal.on("show.bs.modal", refreshCustomData);
+    // Match AMQ Settings so SweetAlert inputs outside the modal can keep focus.
+    $modal.on("shown.bs.modal", () => {
+        $(document).off("focusin.modal");
+        if ($("#qllCustomBrowser").is(":visible")) scrollToCustomPreview();
     });
-    $listBody.on("click", ".qllLoadListButton", event => {
-        const list = $(event.currentTarget).closest(".qllRow").data("list");
-        loadList(list);
+    $modal.on("hide.bs.modal", () => hotkeyController.cancelRecording());
+    $("#qllTabContainer").on("click", ".tab[data-tab]", function () {
+        switchTab(this.dataset.tab);
+    });
+    $("#qllNativeSettings").on("click", openAnimeListSettings);
+    $("#qllClear").on("click", clearCurrentLists);
+    $("#qllManage").on("click", () => {
+        previewListId = activeCustom()?.customListId ?? previewListId;
+        switchTab("qllCustom");
+    });
+    $("#qllFirstList").on("click", () => {
+        switchTab("qllEdit");
+        if (!$editTable.children().length) addDraft();
+    });
+    $("#qllAdd").on("click", addDraft);
+    $("#qllSave").on("click", saveEditedLists);
+    $("#qllCancel").on("click", () => {
+        renderEditTable();
+        switchTab("qllUse");
+    });
+    $listBody.on("click", ".qllLoadListButton", function () {
+        const $row = $(this).closest(".qllRow");
+        const list = $row.data("list");
+        if ($row.hasClass("selected")) deactivateList(list);
+        else loadList(list);
     });
     $editTable.on("click", "button[data-edit-action]", handleEditRowAction);
-    bindEditRowDragEvents();
+    $editTable.on("change", ".type, .qllPresetMode", function () {
+        updateDraftControls($(this).closest(".qllEditRow"));
+    });
     $("#qllAutoUpdateOnLogin").on("change", function () {
         autoUpdateOnLogin = this.checked;
         saveSettings();
     });
-    $("#qllSelectedColor").on("change", function () {
-        selectedColor = this.value;
-        applySelectedColor();
-        saveSettings();
-    });
+    $("#qllImport").on("click", () => $("#qllImportFile").trigger("click"));
+    $("#qllExport").on("click", exportSettings);
     $("#qllImportFile").on("change", function () {
         importSettings(this);
+    });
+}
+
+// Resolve a saved ID against the current account, including after a rename
+function findCustom(id) {
+    return customListHandler.customListMap.get(id);
+}
+
+// Library selection and the anime list used for song selection are independent
+function activeCustom() {
+    return customListHandler.sortedLists.find(list => list.$entryAnimeList.hasClass("selected"));
+}
+
+// A mixed list cannot be used as the player's anime list, even with zero songs
+function fillCustomOptions($select, id, emptyText) {
+    $select.empty().append(new Option(emptyText, ""));
+    for (const list of customListHandler.sortedLists) {
+        const suffix = list.onlyAnime ? list.entryCount : "Song pool only";
+        const option = new Option(`${list.name} · ${suffix}`, list.customListId);
+        $(option).data("id", list.customListId);
+        option.disabled = !list.onlyAnime;
+        $select.append(option);
+    }
+    if (id != null && !findCustom(id)) {
+        const missing = new Option("Unavailable list #" + id, id);
+        $(missing).data("id", id);
+        missing.disabled = true;
+        $select.append(missing);
+    }
+    $select[0].value = id ?? "";
+}
+
+// Read the original ID type from AMQ's map, retaining missing IDs in drafts
+function selectedId(select) {
+    return $(select.selectedOptions[0]).data("id") ?? null;
+}
+
+// Update only the live controls when AMQ's native selection changes
+function refreshCustomSelection() {
+    const active = activeCustom();
+    const mode = customListHandler.customListAnimeList.currentMode;
+    $("#qllActiveCustom").val(active?.customListId ?? "");
+    $("#qllModes button").each(function () {
+        const id = Number(this.dataset.mode);
+        $(this).toggleClass("selected", mode === id);
+        this.disabled = id !== 0 && !active?.onlyAnime;
+    });
+    refreshPreviewModes(active, mode);
+    refreshListSelection();
+}
+
+// Mark the active list independently of the list being previewed
+function refreshPreviewModes(active, mode) {
+    $("#qllCustomLists button").each(function () {
+        const playing = mode > 0 && $(this).data("list") === active;
+        $(this).find(".fa-check").prop("hidden", !playing);
+    });
+    $("#qllPreviewModes button").each(function () {
+        const id = Number(this.dataset.mode);
+        const selected = active?.customListId === previewListId && mode === id;
+        $(this).toggleClass("selected", selected);
+        this.title = selected ? "Turn off active list" : modeHints[id];
+    });
+}
+
+// Rebuild options when the library changes, preserving unsaved editor values
+function refreshCustomData() {
+    fillCustomOptions($("#qllActiveCustom"), activeCustom()?.customListId, "No list");
+    $editTable.find(".qllPresetList").each(function () {
+        const id = selectedId(this);
+        fillCustomOptions($(this), id, "Select list");
+    });
+    renderSavedLists();
+    refreshCustomSelection();
+    if ($("#qllTabContainer .selected").data("tab") === "qllCustom") renderCustomLists();
+}
+
+// Use AMQ's own entry handler and mode updater for all selection changes
+function applyCustom(id, mode) {
+    const list = findCustom(id);
+    if (mode > 0 && !list?.onlyAnime) return false;
+    if (mode > 0 && list !== activeCustom()) {
+        list.$entryAnimeList.triggerHandler("click");
+    }
+    customListHandler.customListAnimeList.updateMode(mode);
+    refreshCustomSelection();
+    return true;
+}
+
+// Disable custom list mode and deselect the list without deleting it from the library
+function clearCustomSelection() {
+    customListHandler.customListAnimeList.updateMode(0);
+    if (activeCustom()) $("#smCustomListNoListEntry").triggerHandler("click");
+    refreshCustomSelection();
+}
+
+// Connect native server updates and manager actions
+function bindCustomListControls() {
+    for (const [mode, label] of customModes.entries()) {
+        const $button = $("<button>", {
+            type: "button",
+            text: label,
+            "data-mode": mode,
+            title: modeHints[mode]
+        }).appendTo("#qllModes");
+        if (mode > 0) {
+            $button.clone()
+                .text(mode === 1 ? "Use only" : label)
+                .prepend($("<i>", { class: "fa fa-check", "aria-hidden": "true" }))
+                .appendTo("#qllPreviewModes");
+        }
+    }
+    $("#qllModes").on("click", "button", function () {
+        applyCustom(activeCustom()?.customListId, Number(this.dataset.mode));
+    });
+    $("#qllActiveCustom").on("change", function () {
+        const list = findCustom(selectedId(this));
+        if (!list?.onlyAnime) return clearCustomSelection();
+        list.$entryAnimeList.triggerHandler("click");
+        refreshCustomSelection();
+    });
+    $("#qllCreate").on("click", () => promptCustomList("create"));
+    $("#qllImportCode").on("click", () => promptCustomList("import"));
+    $("#qllCustomLists").on("click", "button", function () {
+        showCustomPreview($(this).data("list"));
+    });
+    $("#qllPreviewModes").on("click", "button", function () {
+        if ($(this).hasClass("selected")) clearCustomSelection();
+        else applyCustom(previewListId, Number(this.dataset.mode));
+    });
+    $("#qllCustomPreview").on("click", "[data-custom]", handleCustomAction);
+    for (const event of ["new custom list", "custom list imported"]) {
+        bindGameListener(event, payload => {
+            if (payload.description) previewListId = payload.description.id;
+            refreshCustomData();
+        }, { afterClient: true });
+    }
+    bindGameListener("delete custom list", refreshCustomData, { afterClient: true });
+    $("#smCustomListEntriesContainer, #smCustomListNoListEntry, .smCustomListModeOption").on("click", () => {
+        queueMicrotask(refreshCustomSelection);
+    });
+}
+
+// Show only the counts that describe this list
+function customListCounts(list) {
+    const counts = [];
+    if (list.animeMap.size) counts.push(list.animeMap.size + " anime");
+    if (list.songMap.size) counts.push(list.songMap.size + (list.songMap.size === 1 ? " song" : " songs"));
+    return counts.join(" · ") || "Empty list";
+}
+
+// Rebuild the index while keeping the preview on the same list after a rename
+function renderCustomLists() {
+    const lists = customListHandler.sortedLists;
+    const $index = $("#qllCustomLists").empty();
+    $("#qllCustomCount").text(`${lists.length} / ${customListHandler.MAX_LIST_COUNT}`);
+    $("#qllCustomEmpty").prop("hidden", lists.length > 0);
+    $("#qllCustomBrowser").prop("hidden", !lists.length);
+    if (!lists.length) {
+        previewListId = null;
+        $("#qllEntries").empty();
+        return;
+    }
+    for (const list of lists) {
+        const $button = $(/*html*/`
+            <button type="button" class="qllFlat qllCustomList">
+                <i class="fa fa-fw ${list.onlyAnime ? "fa-tv" : "fa-music"}" aria-hidden="true"></i>
+                <span><strong></strong><small></small></span>
+                <i class="fa fa-check" title="Active list" aria-hidden="true" hidden></i>
+            </button>
+        `).data("list", list);
+        $button.find("strong").text(list.name);
+        $button.find("small").text(customListCounts(list));
+        $index.append($button);
+    }
+    showCustomPreview(findCustom(previewListId) ?? activeCustom() ?? lists[0]);
+}
+
+// Browse a list without changing AMQ's active selection or mode
+function showCustomPreview(list) {
+    previewListId = list.customListId;
+    const $index = $("#qllCustomLists");
+    $index.children().each(function () {
+        $(this).toggleClass("selected", $(this).data("list") === list);
+    });
+    $("#qllPreviewName").text(list.name);
+    $("#qllPreviewCount").text(customListCounts(list) + (list.onlyAnime ? "" : " · Song pool only"));
+    $("#qllPreviewModes").prop("hidden", !list.onlyAnime);
+    refreshPreviewModes(activeCustom(), customListHandler.customListAnimeList.currentMode);
+    loadPreviewEntries(list);
+    scrollToCustomPreview();
+}
+
+// Move only the list index when the preview is outside its visible area
+function scrollToCustomPreview() {
+    const index = document.getElementById("qllCustomLists");
+    const selected = index.querySelector(".selected");
+    const bottom = selected.offsetTop + selected.offsetHeight;
+    if (selected.offsetTop < index.scrollTop) {
+        index.scrollTop = selected.offsetTop;
+    }
+    else if (bottom > index.scrollTop + index.clientHeight) {
+        index.scrollTop = bottom - index.clientHeight;
+    }
+}
+
+// Apply management actions to the preview, leaving share and delete prompts to AMQ
+function handleCustomAction(event) {
+    const list = findCustom(previewListId);
+    switch (event.currentTarget.dataset.custom) {
+        case "rename":
+            promptCustomList("rename", list);
+            break;
+        case "share":
+            list.$shareButton.triggerHandler("click");
+            break;
+        case "delete":
+            list.$deleteButton.triggerHandler("click");
+            break;
+        case "library":
+            openSongLibrary(list);
+            break;
+    }
+}
+
+// Share a single cache request and resolve whichever list is open when it completes
+function loadPreviewEntries(list) {
+    const $entries = $("#qllEntries").empty().scrollTop(0);
+    if (!list.entryCount) {
+        $entries.text("Empty list");
+        return;
+    }
+    if (libraryCacheHandler.currentMasterId !== null) {
+        renderEntries($entries, list);
+        return;
+    }
+    $entries.text("Loading Song Library…");
+    if (loadingLibrary) return;
+    loadingLibrary = true;
+    libraryCacheHandler.getCache(() => {
+        loadingLibrary = false;
+        const current = findCustom(previewListId);
+        if (current?.entryCount) renderEntries($entries, current);
+    });
+}
+
+// Build the sorted preview off-screen and keep library titles as plain text
+function renderEntries($entries, list) {
+    const entries = [];
+    for (const id of list.animeMap.keys()) {
+        const anime = libraryCacheHandler.getCachedAnime(id);
+        entries.push({ icon: "tv", text: anime?.mainName || "Anime #" + id });
+    }
+    for (const id of list.songMap.keys()) {
+        const song = libraryCacheHandler.getCachedAnnSongEntry(id);
+        const anime = song && libraryCacheHandler.getCachedAnime(song.annId);
+        entries.push({
+            icon: "music",
+            text: song ? song.songEntry.name : "Song #" + id,
+            detail: song ? `${song.songEntry.artist.name} · ${anime.mainName}` : ""
+        });
+    }
+    entries.sort((a, b) => a.text.localeCompare(b.text));
+    const fragment = document.createDocumentFragment();
+    for (const entry of entries) {
+        const $title = $("<span>", { text: entry.text });
+        if (entry.detail) $title.append($("<small>", { text: entry.detail }));
+        $("<div>").append(
+            $("<i>", { class: "fa fa-" + entry.icon, "aria-hidden": "true" }),
+            $title
+        ).appendTo(fragment);
+    }
+    $entries.empty().append(fragment);
+}
+
+// Create, rename or import a list through AMQ's Song Library commands
+async function promptCustomList(action, list) {
+    const manager = customListHandler;
+    if (!list && manager.customListMap.size >= manager.MAX_LIST_COUNT) {
+        manager.displayMaxListReachedMessage();
+        return;
+    }
+    const importing = action === "import";
+    const titles = { create: "Create anime-only list", rename: "Rename list", import: "Import AMQ list" };
+    const result = await Swal.fire({
+        title: titles[action],
+        input: "text",
+        inputPlaceholder: importing ? "Share code" : "List name",
+        inputValue: list?.name || "",
+        inputAttributes: importing ? {} : { maxlength: "30" },
+        showCancelButton: true,
+        confirmButtonText: importing ? "Import" : "Save",
+        inputValidator: text => text.trim() ? undefined : "Enter a value."
+    });
+    if (!result.isConfirmed) return;
+    const value = result.value.trim();
+    let data;
+    if (importing) {
+        data = { shareCode: value };
+    }
+    else if (list) {
+        if (value === list.name || !findCustom(list.customListId)) return;
+        list.name = value;
+        if (manager.activeCustomList === list) manager.$listNameInput.val(value);
+        data = { customListId: list.customListId, newName: value };
+        refreshCustomData();
+    }
+    else {
+        data = { name: value, animeOnly: true };
+    }
+    socket.sendCommand({ type: "customList", command: action + " list", data });
+}
+
+// Avoid closing an active game to navigate to the Song Library
+function openSongLibrary(list) {
+    const view = viewChanger.getCurrentView();
+    if (view !== "main" && view !== "expandLibrary") {
+        messageDisplayer.displayMessage("Open the Song Library from the main menu.");
+        return;
+    }
+    afterClose($modal, () => {
+        if (view === "expandLibrary") {
+            customListHandler.displayList(list);
+            return;
+        }
+        const observer = new MutationObserver(() => {
+            if (viewChanger.getCurrentView() !== "expandLibrary") return;
+            observer.disconnect();
+            if (findCustom(list.customListId)) customListHandler.displayList(list);
+        });
+        observer.observe(document.querySelector("#loadingScreen"), { attributes: true, attributeFilter: ["class"] });
+        viewChanger.changeView("expandLibrary");
     });
 }
 
@@ -376,41 +836,9 @@ function bindGameListener(eventName, handler, { afterClient = false } = {}) {
     new Listener(eventName, callback).bindListener();
 }
 
-// Open or close the window without changing its selected tab
-function toggleWindow() {
-    quickLoadListsWindow.isVisible() ? closeWindow() : quickLoadListsWindow.open();
-}
-
-// Dismiss header hints when closing the window with a button or shortcut
-function closeWindow() {
-    hideHoverHelp(quickLoadListsWindow.window);
-    quickLoadListsWindow.close();
-}
-
-// Open the native list settings from either the header or a shortcut
-function openAnimeListSettings() {
-    $("#settingModal").modal("show");
-    options.selectTab("settingsAnimeListContainer", $("#smAnimeListTab"));
-}
-
-// Select a tab and show its matching section
-function switchTab(tabKey) {
-    const $tabRoot = $("#quickLoadListsWindow");
-    $tabRoot.find(".tab").removeClass("selected");
-    $tabRoot.find(".tabSection").hide();
-    $tabRoot.find(`.tab[data-tab="${tabKey}"]`).addClass("selected");
-    $tabRoot.find(`.tabSection[data-tab="${tabKey}"]`).show();
-}
-
 // Reflect loaded or imported preferences in their controls
 function updateSettingsControls() {
-    $("#qllSelectedColor").val(selectedColor);
     $("#qllAutoUpdateOnLogin").prop("checked", autoUpdateOnLogin);
-}
-
-// Change the highlight without rebuilding the stylesheet
-function applySelectedColor() {
-    quickLoadListsWindow.window[0].style.setProperty("--qll-selected-color", selectedColor);
 }
 
 // Register script information for the installed userscripts menu
@@ -421,113 +849,193 @@ function registerScriptInfo() {
         version: GM_info.script.version,
         link: "https://github.com/kempanator/amq-scripts/raw/main/amqQuickLoadLists.user.js",
         description: `
-            <p>Adds a window for saving and quick loading anime lists</p>
-            <p>To open the window: bottom right gear icon > click "Load Lists"</p>
+            <p>Save and load anime lists and AMQ custom list presets</p>
+            <p>Select "Load Lists" from the bottom right gear menu.</p>
         `
     });
 }
 
-// Render saved entries without discarding a request that is still in flight
+// Render saved entries without discarding a request already in flight
 function renderSavedLists() {
-    const rows = savedLists.map(createSavedListRow);
-    $listBody.empty().append(rows);
+    $listBody.empty().append(savedLists.map(createSavedListRow));
+    $("#qllEmpty").toggle(!savedLists.length);
     refreshLoadingIndicators();
     refreshListSelection();
 }
 
-// Create a saved-list row using text setters for all user-provided values
+// Keep comments and account names as text, never interpolated HTML
 function createSavedListRow(list) {
-    const provider = listProviders[list.type];
     const $row = $("<tr>", { class: "qllRow" }).data("list", list);
-    const $loadButton = $("<button>", {
+    const custom = findCustom(list.customListId);
+    const standalone = list.type === "amq";
+    const name = standalone ? custom?.name || "Unavailable list" : list.username;
+    const $load = $("<button>", {
         type: "button",
-        class: "qllLoadListButton",
-        text: list.username
+        class: "qllFlat qllLoadListButton",
+        text: name
     });
-    const $profileLink = $("<a>", {
-        href: provider.profileUrl + encodeURIComponent(list.username),
-        target: "_blank",
-        rel: "noopener noreferrer",
-        text: provider.shortName
-    });
-    const $statuses = $("<td>", { class: "status" });
-    for (const [key, status] of Object.entries(listStatuses)) {
-        $statuses.append(
-            $("<span>", { text: status.label, title: status.title })
-                .toggleClass("disabled", !list[key])
-        );
+    $row.append($("<td>").append($load));
+    const $statuses = $("<td>");
+    if (standalone) {
+        $row.append($("<td>").text("AMQ"));
+        $statuses.text("—");
     }
-    $row.append(
-        $("<td>", { class: "username" }).append($loadButton),
-        $("<td>", { class: "type" }).append($profileLink),
-        $statuses,
-        $("<td>", { class: "comment" }).append(
-            document.createTextNode(list.comment),
-            $("<i>", { "aria-hidden": "true", class: "fa fa-spinner fa-spin qllLoadingSpinner hidden" })
-        )
-    );
+    else {
+        const provider = listProviders[list.type];
+        const $link = $("<a>", {
+            href: provider.profileUrl + encodeURIComponent(list.username),
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: provider.shortName
+        });
+        $row.append($("<td>").append($link));
+        const $flags = $("<div>", { class: "qllFlags" }).appendTo($statuses);
+        for (const [key, status] of Object.entries(listStatuses)) {
+            $("<span>", {
+                text: status.label,
+                title: status.title + (list[key] ? " included" : " excluded")
+            }).toggleClass("included", list[key]).appendTo($flags);
+        }
+    }
+    const $preset = $("<td>", { class: "qllPresetLabel" });
+    if (list.customMode > 0 && !custom?.onlyAnime) {
+        $preset.text(custom ? "Song pool only" : "Missing AMQ list").addClass("qllWarning");
+    }
+    else if (list.customMode > 0 && !standalone) {
+        $preset.text(customModes[list.customMode] + " · " + custom.name);
+    }
+    else {
+        $preset.text(list.customMode === -1 ? noChangeLabel : customModes[list.customMode]);
+    }
+    $row.append($statuses, $("<td>").text(list.comment), $preset);
+    $row.append(/*html*/`
+        <td>
+            <button type="button" class="qllFlat qllLoadListButton">
+                <i class="fa fa-play qllLoadIcon" aria-hidden="true"></i>
+                <i class="fa fa-spinner fa-spin qllLoadingSpinner hidden" aria-hidden="true"></i>
+            </button>
+        </td>
+    `);
     return $row;
 }
 
-// Rebuild editable rows after startup or an import
+// Rebuild editable rows after startup, cancellation or an import
 function renderEditTable() {
-    $editTable.empty();
-    for (const list of savedLists) {
-        $editTable.append(createEditRow(list));
-    }
+    $editTable.empty().append(savedLists.map(createEditRow));
 }
 
-// Give a new draft the same included statuses as the original editor
-function createEmptyList() {
-    const list = { username: "", type: "anilist", comment: "" };
+// Include every status and leave the active AMQ list unchanged by default
+function addDraft() {
+    const list = {
+        username: "",
+        type: "anilist",
+        comment: "",
+        customMode: -1,
+        customListId: null
+    };
     for (const key of Object.keys(listStatuses)) {
         list[key] = true;
     }
-    return list;
+    const $row = createEditRow(list).appendTo($editTable);
+    $row.find(".username").trigger("focus");
 }
 
-// Build one editor row from a single list object
+// Build an editable provider row with optional custom list settings
 function createEditRow(list) {
     const $row = $(/*html*/`
         <div class="qllEditRow">
-            <span class="qllDragHandle" draggable="true" title="Drag to reorder">
-                <i class="fa fa-bars" aria-hidden="true"></i>
-            </span>
-            <input class="form-control username" type="text" placeholder="username">
-            <select class="form-control type"></select>
-            <div class="qllStatusButtons"></div>
-            <input class="form-control comment" type="text" placeholder="comment">
-            <button type="button" class="btn btn-danger delete" data-edit-action="delete">
-                <i class="fa fa-minus" aria-hidden="true"></i>
+            <button type="button" class="qllFlat qllGrip" draggable="true" title="Drag or use arrow keys to reorder"></button>
+            <div class="qllDraftFields">
+                <input class="username" type="text" placeholder="Username">
+                <select class="type" title="Provider"></select>
+                <div class="qllStatusButtons"></div>
+                <input class="comment" type="text" placeholder="Comment">
+                <button type="button" class="qllFlat qllPresetToggle" data-edit-action="preset">
+                    <i class="fa fa-list-ul" aria-hidden="true"></i>
+                </button>
+            </div>
+            <button type="button" class="qllFlat qllTrash" data-edit-action="delete" title="Remove saved row">
+                <i class="fa fa-trash" aria-hidden="true"></i>
             </button>
+            <div class="qllPresetFields" style="display: none">
+                <label>AMQ list <select class="qllPresetMode"></select></label>
+                <select class="qllPresetList" title="AMQ custom list"></select>
+            </div>
         </div>
     `);
     $row.find(".username").val(list.username);
-    const $type = $row.find(".type");
-    for (const type of Object.keys(listProviders)) {
-        $type.append($("<option>", { value: type, text: type }));
-    }
-    $type.val(list.type);
     $row.find(".comment").val(list.comment);
+    const $type = $row.find(".type");
+    for (const [type, provider] of Object.entries(listProviders)) {
+        $type.append(new Option(provider.name, type));
+    }
+    $type.append(new Option("AMQ only", "amq")).val(list.type);
+
     const $statuses = $row.find(".qllStatusButtons");
     for (const [key, status] of Object.entries(listStatuses)) {
-        $statuses.append($("<button>", {
-            "type": "button",
-            "class": "btn btn-default status " + key,
+        $("<button>", {
+            type: "button",
             "data-edit-action": "status",
             "data-status": key,
             "data-enabled": String(list[key]),
-            "title": status.title,
-            "text": status.label
-        }));
+            title: status.title,
+            text: status.label
+        }).appendTo($statuses);
     }
+    const $mode = $row.find(".qllPresetMode");
+    $mode.append(new Option(noChangeLabel, -1));
+    for (const [id, name] of customModes.entries()) {
+        $mode.append(new Option(name, id));
+    }
+    $mode.val(list.type === "amq" ? -1 : list.customMode);
+    fillCustomOptions($row.find(".qllPresetList"), list.customListId, "Select list");
+    updateDraftControls($row);
     return $row;
+}
+
+// Use the same list selector inline for AMQ-only rows and in the optional provider preset
+function updateDraftControls($row) {
+    const standalone = $row.find(".type").val() === "amq";
+    const $list = $row.find(".qllPresetList");
+    if (standalone !== $row.hasClass("qllStandalone")) {
+        $row.toggleClass("qllStandalone", standalone);
+        setPresetExpanded($row, false);
+        if (standalone) $list.prependTo($row.find(".qllDraftFields"));
+        else $list.appendTo($row.find(".qllPresetFields"));
+    }
+    const mode = Number($row.find(".qllPresetMode").val());
+    $list.prop("hidden", !standalone && mode <= 0);
+    $row.find(".qllPresetToggle").attr("title", "AMQ preset · " + (customModes[mode] ?? noChangeLabel));
+}
+
+// Finish any pending slide before changing the preset editor's visibility
+function setPresetExpanded($row, expanded, duration = 0) {
+    $row.toggleClass("qllExpanded", expanded);
+    const $fields = $row.find(".qllPresetFields").stop(true, true);
+    if (expanded) $fields.slideDown(duration);
+    else $fields.slideUp(duration);
+}
+
+// Move one draft at a time while retaining focus on the six-dot grip
+function moveDraft(event) {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const row = event.currentTarget.closest(".qllEditRow");
+    const upwards = event.key === "ArrowUp";
+    const sibling = upwards ? row.previousElementSibling : row.nextElementSibling;
+    if (!sibling) return;
+    if (upwards) sibling.before(row);
+    else sibling.after(row);
+    event.currentTarget.focus();
+    row.scrollIntoView({ block: "nearest" });
 }
 
 // Reorder drafts with a drag handle while leaving form controls interactive
 function bindEditRowDragEvents() {
     let drag = null;
-    $editTable.on("dragstart", ".qllDragHandle", event => {
+    $editTable.on("keydown", ".qllGrip", moveDraft);
+    $editTable.on("dragstart", ".qllGrip", event => {
         const row = $(event.currentTarget).closest(".qllEditRow")[0];
         drag = { row, nextSibling: row.nextSibling, dropped: false };
         const transfer = event.originalEvent.dataTransfer;
@@ -552,7 +1060,7 @@ function bindEditRowDragEvents() {
         event.preventDefault();
         drag.dropped = true;
     });
-    $editTable.on("dragend", ".qllDragHandle", () => {
+    $editTable.on("dragend", ".qllGrip", () => {
         if (!drag.dropped) {
             $editTable[0].insertBefore(drag.row, drag.nextSibling);
         }
@@ -561,7 +1069,7 @@ function bindEditRowDragEvents() {
     });
 }
 
-// Handle draft deletion and status changes without rebuilding the editor
+// Update only the draft containing the clicked control
 function handleEditRowAction(event) {
     const button = event.currentTarget;
     const $row = $(button).closest(".qllEditRow");
@@ -569,52 +1077,102 @@ function handleEditRowAction(event) {
         case "delete":
             $row.remove();
             break;
+        case "preset":
+            setPresetExpanded($row, !$row.hasClass("qllExpanded"), 140);
+            break;
         case "status":
             button.dataset.enabled = String(button.dataset.enabled !== "true");
             break;
     }
 }
 
-// Commit drafts while leaving the editable rows in their current order
+// Validate each draft before replacing any saved presets
 function saveEditedLists() {
-    savedLists = $editTable.children(".qllEditRow").toArray().map(row => {
+    const drafts = [];
+    for (const row of $editTable.children().toArray()) {
         const $row = $(row);
+        const type = $row.find(".type").val();
+        const username = type === "amq" ? "" : $row.find(".username").val().trim();
+        const customMode = type === "amq" ? 1 : Number($row.find(".qllPresetMode").val());
+        const customListId = customMode > 0 ? selectedId($row.find(".qllPresetList")[0]) : null;
+        if (type !== "amq" && !username) {
+            $row.find(".username").trigger("focus");
+            messageDisplayer.displayMessage("Enter a username for each provider.");
+            return;
+        }
+        if (customMode > 0 && !findCustom(customListId)?.onlyAnime) {
+            if (type !== "amq") setPresetExpanded($row, true);
+            $row.find(".qllPresetList").trigger("focus");
+            messageDisplayer.displayMessage("Choose an available anime-only list.");
+            return;
+        }
         const list = {
-            username: $row.find(".username").val(),
-            type: $row.find(".type").val(),
+            username,
+            type,
+            customMode,
+            customListId,
             comment: $row.find(".comment").val()
         };
         for (const key of Object.keys(listStatuses)) {
-            list[key] = $row.find("[data-status=" + key + "]").attr("data-enabled") === "true";
+            list[key] = $row.find(`[data-status="${key}"]`).attr("data-enabled") === "true";
         }
-        return list;
+        drafts.push(list);
+    }
+    savedLists = drafts;
+    $editTable.children(".qllExpanded").each(function () {
+        setPresetExpanded($(this), false);
     });
     renderSavedLists();
     saveSettings();
+    switchTab("qllUse");
 }
 
-// Compare list identities and flags independently of their display comments
-function listsMatch(first, second) {
-    if (first.type !== second.type) return false;
-    if (first.username.trim().toLowerCase() !== second.username.trim().toLowerCase()) return false;
-    return Object.keys(listStatuses).every(key => first[key] === second[key]);
+// Match providers and included statuses, ignoring the comment
+function providerMatches(first, second) {
+    return first.type === second.type &&
+        first.username.trim().toLowerCase() === second.username.trim().toLowerCase() &&
+        Object.keys(listStatuses).every(key => first[key] === second[key]);
 }
 
-// Highlight every saved entry matching the current game settings
+// Synchronize the selection and effective source summary with AMQ's native state
 function refreshListSelection() {
+    const active = activeCustom();
+    const mode = customListHandler.customListAnimeList.currentMode;
     const statuses = {};
     for (const [key, status] of Object.entries(listStatuses)) {
         statuses[key] = status.$checkbox.prop("checked");
     }
-    $listBody.children(".qllRow").each(function () {
-        const list = $(this).data("list");
-        const currentList = {
+    $listBody.children().each(function () {
+        const $row = $(this);
+        const list = $row.data("list");
+        const provider = listProviders[list.type];
+        const providerMatch = !provider || providerMatches(list, {
             ...statuses,
             type: list.type,
-            username: listProviders[list.type].$username.val()
-        };
-        $(this).toggleClass("selected", listsMatch(list, currentList));
+            username: provider.$username.val()
+        });
+        const customMatch = list.customMode === -1 || (
+            list.customMode === mode && (!mode || (active?.onlyAnime && active.customListId === list.customListId))
+        );
+        const selected = providerMatch && customMatch;
+        $row.toggleClass("selected", selected);
+        $row.find(".qllLoadListButton").attr("title", selected ? "Turn off active list" : "Load preset");
+        $row.find(".qllLoadIcon").toggleClass("fa-check", selected).toggleClass("fa-play", !selected);
     });
+
+    const accounts = [];
+    for (const provider of Object.values(listProviders)) {
+        const username = provider.$username.val().trim();
+        if (username) accounts.push(provider.name + ": " + username);
+    }
+    let summary = accounts.join(", ") || "No provider";
+    if (active?.onlyAnime && mode === 1) {
+        summary = "AMQ: " + active.name;
+    }
+    else if (active?.onlyAnime && mode > 1) {
+        summary += (mode === 2 ? " + " : " − ") + active.name;
+    }
+    $("#qllCurrent").text(summary);
 }
 
 // Send the same update command for loading, refreshing, or removing a provider list
@@ -626,9 +1184,25 @@ function sendListUpdate(type, username) {
     });
 }
 
+// Turn off only the sources selected by this preset, preserving independent lists
+function deactivateList(list) {
+    if (list.type !== "amq") removeProviderList(list.type, true);
+    if (list.customMode > 0) clearCustomSelection();
+    else refreshListSelection();
+}
+
 // Keep a snapshot of the requested list until its result or timeout arrives
 function loadList(list) {
-    if (pendingListLoad || !list.username.trim()) return;
+    if (pendingListLoad) return;
+    if (list.customMode > 0 && !findCustom(list.customListId)?.onlyAnime) {
+        messageDisplayer.displayMessage("This AMQ list is unavailable. Edit the saved preset first.");
+        return;
+    }
+    if (list.type === "amq") {
+        applyCustom(list.customListId, 1);
+        return;
+    }
+    if (!list.username.trim()) return;
     const request = { list: { ...list }, timeoutId: null };
     pendingListLoad = request;
     request.timeoutId = setTimeout(() => {
@@ -652,17 +1226,21 @@ function clearPendingListLoad() {
 
 // Keep loading feedback attached to matching rows after table rebuilds
 function refreshLoadingIndicators() {
+    const pending = pendingListLoad?.list;
     $listBody.children(".qllRow").each(function () {
         const list = $(this).data("list");
-        const loading = pendingListLoad !== null && listsMatch(list, pendingListLoad.list);
+        const loading = pending && providerMatches(list, pending) &&
+            pending.customMode === list.customMode && pending.customListId === list.customListId;
         $(this).find(".qllLoadingSpinner").toggleClass("hidden", !loading);
+        $(this).find(".qllLoadIcon").toggleClass("hidden", !!loading);
+        $(this).find(".qllLoadListButton").prop("disabled", !!pending);
     });
 }
 
 // Apply statuses and remove other lists only after a successful load
 function handleListUpdateResult(result) {
     queueMicrotask(refreshListSelection);
-    // Removal replies share this event and must not finish a later load.
+    // Removal replies share this event and must not finish a later load
     if (result.message === "setting_window.anime_list.update_messages.list_removed") return;
     const list = clearPendingListLoad();
     if (!list) return;
@@ -672,27 +1250,31 @@ function handleListUpdateResult(result) {
     }
     listProviders[list.type].$username.val(list.username);
     applyListStatuses(list);
+    if (list.customMode !== -1 && !applyCustom(list.customListId, list.customMode)) {
+        messageDisplayer.displayMessage("Provider loaded, but the AMQ list is no longer available.");
+    }
     for (const type of Object.keys(listProviders)) {
         if (type !== list.type) removeProviderList(type);
     }
 }
 
-// Remove a provider only when AMQ currently has an imported list for it
-function removeProviderList(type) {
+// Regular loads only replace providers that AMQ has already imported
+function removeProviderList(type, force = false) {
     const provider = listProviders[type];
-    if (!provider.$lastUpdate.text()) return;
+    if (!force && !provider.$lastUpdate.text()) return;
     provider.$username.val("");
     sendListUpdate(type, "");
 }
 
 // Clear all active lists from any of the existing clear controls
 function clearCurrentLists() {
-    clearPendingListLoad();
-    for (const type of Object.keys(listProviders)) {
-        removeProviderList(type);
+    const pending = clearPendingListLoad();
+    for (const [type, provider] of Object.entries(listProviders)) {
+        // An import may still be waiting for its first update date
+        removeProviderList(type, pending?.type === type || !!provider.$username.val().trim());
     }
-    refreshListSelection();
-    messageDisplayer.displayMessage("Current List Cleared");
+    clearCustomSelection();
+    messageDisplayer.displayMessage("All current lists cleared");
 }
 
 // Preserve the existing provider priority for automatic login refreshes
@@ -743,8 +1325,8 @@ function validateImport(value) {
         throw new Error("Expected an object containing savedLists.");
     }
     const imported = normalizeSettings(value);
-    if (imported.savedLists.length !== value.savedLists.length || imported.savedLists.some(list => !list.username)) {
-        throw new Error("Each list needs a username and a supported list provider.");
+    if (imported.savedLists.length !== value.savedLists.length || imported.savedLists.some(list => list.type !== "amq" && !list.username.trim())) {
+        throw new Error("Check the provider names, usernames and AMQ list presets.");
     }
     return imported;
 }
@@ -777,11 +1359,9 @@ async function importSettings(fileInput) {
 
     savedLists = settings.savedLists;
     if (mode === "restore") {
-        selectedColor = settings.selectedColor;
         autoUpdateOnLogin = settings.autoUpdateOnLogin;
         hotkeyController.setBindings(settings.hotKeys);
         updateSettingsControls();
-        applySelectedColor();
     }
     renderSavedLists();
     renderEditTable();
@@ -796,23 +1376,10 @@ function prepareListImport(imported, mode) {
         ? settings.savedLists.concat(imported.savedLists)
         : imported.savedLists;
     if (mode === "restore") {
-        settings.hotKeys = prepareImportedHotkeys(imported.hotKeys);
-        settings.selectedColor = imported.selectedColor;
+        settings.hotKeys = hotkeyController.normalizeImportedBindings(imported.hotKeys);
         settings.autoUpdateOnLogin = imported.autoUpdateOnLogin;
     }
     return settings;
-}
-
-// Prepare the same bindings that setBindings would apply after saving
-function prepareImportedHotkeys(value) {
-    const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    const bindings = {};
-    for (const [action, fallback] of Object.entries(hotkeyController.defaults)) {
-        bindings[action] = Object.hasOwn(imported, action)
-            ? HotkeyController.normalizeBinding(imported[action])
-            : fallback;
-    }
-    return bindings;
 }
 
 // Download the same settings payload used for local storage
@@ -864,11 +1431,9 @@ function loadSettings() {
 // Repair saved fields without changing any runtime globals
 function normalizeSettings(value) {
     const settings = {
-        selectedColor: "#4497ea",
         autoUpdateOnLogin: false,
         savedLists: []
     };
-    if (typeof value.selectedColor === "string") settings.selectedColor = value.selectedColor;
     if (typeof value.autoUpdateOnLogin === "boolean") settings.autoUpdateOnLogin = value.autoUpdateOnLogin;
     if (Array.isArray(value.savedLists)) {
         for (const entry of value.savedLists) {
@@ -880,14 +1445,22 @@ function normalizeSettings(value) {
     return settings;
 }
 
-// Keep known providers, string fields, and boolean status flags
+// Keep provider fields and the optional custom list reference in each preset
 function normalizeSavedList(value) {
-    if (!value || typeof value.username !== "string") return null;
-    if (typeof value.type !== "string" || !Object.hasOwn(listProviders, value.type)) return null;
+    if (!value || typeof value.type !== "string") return null;
+    const standalone = value.type === "amq";
+    if (!standalone && (!Object.hasOwn(listProviders, value.type) || typeof value.username !== "string")) return null;
+    const customMode = standalone ? 1 : value.customMode ?? -1;
+    if (!Number.isInteger(customMode) || customMode < -1 || customMode > 3) return null;
+    const customListId = customMode > 0 ? value.customListId : null;
+    if (customMode > 0 && !Number.isInteger(customListId) &&
+        !(typeof customListId === "string" && customListId.trim())) return null;
     const list = {
-        username: value.username,
+        username: standalone ? "" : value.username,
         type: value.type,
-        comment: typeof value.comment === "string" ? value.comment : ""
+        comment: typeof value.comment === "string" ? value.comment : "",
+        customMode,
+        customListId
     };
     for (const key of Object.keys(listStatuses)) {
         list[key] = value[key] === true;
@@ -897,7 +1470,7 @@ function normalizeSavedList(value) {
 
 // Collect the individual persisted globals for storage and exports
 function getSettingsData() {
-    return { savedLists, hotKeys: hotkeyController.bindings, selectedColor, autoUpdateOnLogin };
+    return { savedLists, hotKeys: hotkeyController.bindings, autoUpdateOnLogin };
 }
 
 // Save the current settings or a prepared backup before applying it
@@ -905,280 +1478,579 @@ function saveSettings(settings = getSettingsData()) {
     localStorage.setItem(storageKey, JSON.stringify(settings));
 }
 
-// Keep layout rules scoped to this script and dynamic color in one CSS variable
+// Match the CSLG modal spacing, panel colors and six-dot row grips
 function applyStyles() {
-    const css = /*css*/ `
-        #quickLoadListsWindow .modal-header {
-            height: 74px;
-            padding: 0;
+    const style = document.createElement("style");
+    style.id = "quickLoadListsStyle";
+    style.textContent = /*css*/`
+        #qllSettingsModal {
+            --qllHeader: var(--primaryColor, #1b1b1b);
+            --qllPanel: color-mix(in srgb, var(--primaryColor, #1b1b1b), var(--secondaryColor, #424242));
+            --qllAccent: var(--accentColor, #4497ea);
+            --qllHighlight: var(--accentColorContrast, #80c7ff);
+            --qllDivider: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+            color: var(--textColor, #e6e6e6);
         }
-        #quickLoadListsWindow .qllHeaderRow {
+        #qllSettingsModal .modal-dialog {
+            width: 800px;
+            max-width: calc(100% - 20px);
+            margin-left: auto;
+            margin-right: auto;
+        }
+        #qllSettingsModal .modal-content {
+            display: flex;
+            flex-direction: column;
+            max-height: calc(100dvh - 60px);
+        }
+        #qllSettingsModal .modal-header, #qllTabContainer {
+            flex: none;
+        }
+        #qllSettingsModal .close {
+            margin-right: 11px;
+        }
+        #qllTabContainer > .tab > h5 {
+            margin: 5px;
+        }
+        #qllInfoTab {
+            width: 45px;
+        }
+        @media (max-width: 680px) {
+            #qllTabContainer {
+                display: flex;
+                flex-wrap: wrap;
+                min-width: 0;
+                height: auto;
+            }
+            #qllTabContainer > .tab {
+                height: 27px;
+            }
+            #qllInfoTab {
+                margin-left: auto;
+            }
+        }
+        .qllInfoIdentity, .qllInfoLinks {
             display: flex;
             align-items: center;
+        }
+        .qllInfoIdentity {
+            flex-wrap: wrap;
             gap: 12px;
-            height: 45px;
-            padding: 0 15px 0 10px;
+            padding: 14px;
         }
-        #quickLoadListsWindow .modal-header h2 {
-            margin: 0;
+        .qllInfoIdentity > i {
+            padding: 10px;
+            border-radius: 4px;
+            background: color-mix(in srgb, var(--accentColor, #337ab7) 32%, transparent);
+            color: var(--qllHighlight);
             font-size: 22px;
-            text-align: left;
         }
-        #quickLoadListsWindow .qllHeaderActions {
+        .qllInfoTitle {
+            font-size: 18px;
+            font-weight: normal;
+        }
+        .qllInfoMeta {
+            font-size: 12px;
+            color: color-mix(in srgb, currentColor 82%, transparent);
+        }
+        .qllInfoLinks {
+            margin-left: auto;
+            gap: 14px;
+        }
+        #qllSettingsModal .modal-body {
+            padding: 12px;
+            min-height: 0;
+            overflow-y: auto;
+            scrollbar-width: thin;
+        }
+        #qllSettingsModal .modal-footer {
             display: flex;
             flex: none;
             align-items: center;
+            gap: 10px;
+            padding: 12px;
+        }
+        #qllSettingsModal .modal-footer::before,
+        #qllSettingsModal .modal-footer::after {
+            display: none;
+        }
+        #qllCurrent {
+            flex: 1;
+            text-align: left;
+            overflow-wrap: anywhere;
+        }
+        #qllSettingsModal .tabSection,
+        .qllSettingsColumns {
+            display: grid;
+            grid-auto-columns: minmax(0, 1fr);
+            gap: 12px;
+        }
+        .qllSettingsColumns {
+            grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+            align-items: start;
+        }
+        .qllSettingsPanel {
+            background: var(--qllPanel);
+            border-radius: 4px;
+            overflow: hidden;
+            min-width: 0;
+        }
+        .qllSettingsPanel > h4,
+        .qllLine,
+        .qllActions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            padding: 9px 10px;
+            margin: 0;
+        }
+        .qllSettingsPanel > h4 {
             gap: 8px;
+            background: var(--qllHeader);
+            font-size: 14px;
+            font-weight: bold;
+        }
+        #qllSettingsModal .qllRight {
             margin-left: auto;
         }
-        #quickLoadListsWindow .qllHeaderButton,
-        #quickLoadListsWindow .qllLoadListButton {
+        .qllActions {
             padding: 0;
+            justify-content: flex-end;
+        }
+        #qllSettingsModal label {
+            font-weight: normal;
+            margin: 0;
+        }
+        #qllSettingsModal input[type=checkbox] {
+            margin: 0;
+            width: 14px;
+            height: 14px;
+            accent-color: var(--qllAccent);
+        }
+        #qllSettingsModal :is(input[type=text], select, .hk-input) {
+            min-width: 0;
+            height: 31px;
+            padding: 5px 8px;
+            color: inherit;
+            background: var(--qllHeader);
             border: 0;
-            background: transparent;
+            border-radius: 3px;
+        }
+        #qllSettingsModal :is(.qllFlat, .hk-clear) {
             color: inherit;
             font: inherit;
+            background: transparent;
+            border: none;
+            padding: 0;
+            min-width: 20px;
             cursor: pointer;
         }
-        #quickLoadListsWindow .qllHeaderButton {
-            font-size: 22px;
-            line-height: 1;
-        }
-        #quickLoadListsWindow .qllClearButton {
-            font-size: 23px;
-        }
-        #quickLoadListsWindow .qllCloseButton {
-            font-size: 25px;
-        }
-        #quickLoadListsWindow .qllHeaderButton:hover {
-            opacity: 0.7;
-        }
-        #quickLoadListsWindow .tabContainer {
-            border-bottom: none;
-        }
-        #quickLoadListsWindow .tabContainer > button.tab {
-            background: transparent;
-            border: 0;
-            padding-left: 0;
-        }
-        #quickLoadListsWindow .tabContainer > button.tab:first-child {
-            padding-left: 20px;
-        }
-        #quickLoadListsWindow .tabContainer .tab::before {
-            box-shadow: none;
-        }
-        #qllGameSettingsControls {
-            margin-top: 15px;
-            text-align: center;
-        }
-        #qllGameSettingsControls .qllGameSettingsTitle {
-            margin-bottom: 5px;
-            font-weight: bold;
-        }
-        #qllGameSettingsControls .qllGameSettingsActions {
-            display: flex;
+        #qllSettingsModal h4 .qllFlat {
+            display: inline-flex;
+            align-items: center;
             justify-content: center;
-            gap: 8px;
+            gap: 6px;
+            padding: 2px 4px;
+            font-size: 13px;
+            font-weight: normal;
         }
-        #qllTable {
-            margin-top: 8px;
+        #qllSettingsModal .qllFlat:where(:enabled):is(:hover, :focus-visible) {
+            color: var(--qllHighlight);
         }
-        #qllTable .qllRow {
-            height: 18px;
-            white-space: nowrap;
+        #qllSettingsModal :is(.qllTrash, .hk-clear):hover {
+            color: #e45454;
         }
-        #qllTable th,
-        #qllTable td {
-            padding: 0;
-            line-height: normal;
-            vertical-align: middle;
+        #qllSettingsModal .qllFlat:disabled {
+            cursor: default;
+            opacity: .65;
+        }
+        #qllSettingsModal [hidden] {
+            display: none;
+        }
+        .qllTablePanel {
+            overflow-x: auto;
+        }
+        #qllTable,
+        #qllHotkeyTable {
+            width: 100%;
         }
         #qllTable th {
-            padding-bottom: 5px;
-            font-weight: bold;
+            background: var(--qllHeader);
+        }
+        #qllTable :is(th, td),
+        #qllHotkeyTable td {
+            padding: 8px 10px;
+            vertical-align: middle;
+        }
+        #qllTable td {
+            max-width: 190px;
+            overflow-wrap: anywhere;
+        }
+        #qllTable :is(th, td):last-child {
+            width: 38px;
+            text-align: center;
         }
         #qllTable .qllLoadListButton {
             text-align: left;
-            white-space: nowrap;
-        }
-        #qllTable .username {
-            padding-left: 10px;
-        }
-        #qllTable .qllLoadListButton:hover {
-            text-shadow: 0 0 5px var(--qll-selected-color);
-        }
-        #qllTable .qllRow.selected .username {
-            color: var(--qll-selected-color);
-        }
-        #qllTable .type {
-            padding-left: 15px;
             font-weight: bold;
-            white-space: nowrap;
+            max-width: 100%;
+            overflow-wrap: anywhere;
         }
-        #qllTable .status {
-            padding-left: 10px;
-            white-space: nowrap;
+        #qllTable .qllPresetLabel {
+            font-size: 13px;
         }
-        #qllTable .status span {
-            padding-left: 5px;
+        .qllWarning {
+            color: #ec985b;
+        }
+        .qllEmpty {
+            text-align: center;
+            padding: 16px;
+        }
+        .qllRow + .qllRow,
+        .qllEditRow + .qllEditRow,
+        #qllEntries > div + div,
+        #qllHotkeyTable tr + tr {
+            border-top: var(--qllDivider);
+        }
+        .qllRow.selected {
+            box-shadow: inset 3px 0 var(--qllAccent);
+            background: color-mix(in srgb, var(--qllAccent) 23%, transparent);
+        }
+        .qllFlags,
+        .qllStatusButtons {
+            display: flex;
+        }
+        .qllStatusButtons {
+            gap: 4px;
+        }
+        .qllFlags span {
+            width: 16px;
+            text-align: center;
+            opacity: .38;
+            font-size: 13px;
+        }
+        .qllFlags .included {
+            opacity: 1;
             font-weight: bold;
         }
-        #qllTable .comment {
-            padding-left: 15px;
+        .qllStatusButtons button {
+            width: 27px;
+            height: 29px;
+            padding: 0;
+            background: var(--qllHeader);
+            color: inherit;
+            opacity: .6;
+            border: none;
+            border-radius: 3px;
         }
-        #qllTable .qllLoadingSpinner {
-            margin-left: 10px;
+        .qllStatusButtons button[data-enabled=true] {
+            background: var(--qllAccent);
+            font-weight: bold;
+            opacity: 1;
         }
-        #qllEditContainer {
-            padding: 6px;
+        .qllStatusButtons button:enabled:hover {
+            filter: brightness(1.2);
         }
-        #quickLoadListsWindow .qllEditorToolbar {
-            display: flex;
-            gap: 4px;
-            margin-bottom: 8px;
-        }
-        #qllEditTable {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-        }
-        #qllEditTable .qllEditRow {
-            display: flex;
-            flex-wrap: wrap;
+        .qllEditRow {
+            display: grid;
+            grid-template-columns: 20px minmax(0, 1fr) 20px;
             align-items: center;
-            gap: 4px;
+            column-gap: 8px;
+            padding: 9px;
         }
-        #qllEditTable .qllStatusButtons {
-            display: flex;
-            flex: none;
-            gap: 4px;
-        }
-        #qllEditTable button {
-            margin: 0;
-        }
-        #qllEditTable .qllDragHandle {
-            flex: none;
-            padding: 7px 8px;
-            font-size: 20px;
-            line-height: 1;
-            cursor: grab;
-            user-select: none;
-        }
-        #qllEditTable .qllDragHandle:hover,
-        #qllEditTable .qllDragging {
-            opacity: 0.7;
-        }
-        #qllEditTable .qllDragHandle:active {
-            cursor: grabbing;
-        }
-        #qllEditTable input,
-        #qllEditTable select {
-            display: inline-block;
-            color: black;
-        }
-        #qllEditTable input.username {
-            flex: 1 1 120px;
-            width: 120px;
-            min-width: 100px;
-            padding: 6px 8px;
-        }
-        #qllEditTable select.type {
-            flex: 0 0 125px;
-            width: 125px;
-            padding: 6px 4px;
-        }
-        #qllEditTable input.comment {
-            flex: 2 1 180px;
-            width: 180px;
-            min-width: 120px;
-            padding: 6px 8px;
-        }
-        #qllEditTable button.status {
-            width: 30px;
-            padding: 6px 0;
-        }
-        #qllEditTable button.status[data-enabled="false"] {
-            opacity: 0.5;
-        }
-        #qllEditTable button.delete {
-            width: 34px;
-            padding: 6px 0;
-        }
-        #qllSettingsContainer {
-            padding: 10px;
-        }
-        #quickLoadListsWindow .qllSettingsRow {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
+        .qllDraftFields {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 130px auto minmax(0, 1.15fr) auto;
             gap: 8px;
-            margin-top: 10px;
-        }
-        #quickLoadListsWindow .qllSettingsRow label {
-            margin: 0;
-            font-weight: normal;
-        }
-        #quickLoadListsWindow .qllCheckboxLabel {
-            display: flex;
             align-items: center;
-            gap: 6px;
-            cursor: pointer;
         }
-        #qllAutoUpdateOnLogin {
-            width: 15px;
-            height: 15px;
-            margin: 0;
+        .qllStandalone .qllDraftFields {
+            grid-template-columns: minmax(0, 1.4fr) 130px minmax(0, 1fr);
         }
-        #qllSelectedColor {
-            width: 60px;
-            color: black;
-        }
-        #qllImportFile {
+        .qllStandalone :is(.username, .qllStatusButtons, .qllPresetToggle) {
             display: none;
         }
-        #qllHotkeyTable th {
-            padding: 0 20px 5px 0;
-            font-weight: bold;
+        #qllSettingsModal .qllPresetToggle {
+            font-size: 15px;
+            width: 24px;
+            height: 31px;
         }
-        #qllHotkeyTable td {
-            padding: 2px 20px 2px 0;
+        .qllPresetFields,
+        .qllPresetFields label {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            min-width: 0;
         }
-        #qllHotkeyTable button.hk-clear {
-            margin-left: 6px;
+        .qllPresetFields {
+            grid-column: 2;
+            padding-top: 8px;
+            font-size: 13px;
+        }
+        .qllPresetList {
+            flex: 1;
+        }
+        #qllSettingsModal .qllGrip {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 30px;
+            cursor: grab;
+            touch-action: none;
+        }
+        .qllGrip::before {
+            content: "";
+            flex: 0 0 12px;
+            height: 18px;
+            background: radial-gradient(circle, currentColor 1.5px, transparent 1.8px) 0 0 / 6px 6px;
+            opacity: .8;
+        }
+        .qllGrip:focus-visible {
+            outline: 2px solid var(--qllHighlight);
+        }
+        .qllDragging {
+            opacity: .55;
+        }
+        #qllActiveCustom {
+            flex: 1 1 205px;
+        }
+        #qllModes {
+            flex: 1.5 1 335px;
+            flex-wrap: wrap;
+        }
+        .qllModeButtons {
+            display: flex;
+            border-radius: 3px;
+            overflow: hidden;
+        }
+        .qllModeButtons button {
+            flex: 1 1 auto;
+            border: 0;
+            background: var(--qllHeader);
+            color: inherit;
+            padding: 6px 10px;
+        }
+        .qllModeButtons button + button {
+            border-left: var(--qllDivider);
+        }
+        .qllModeButtons button:enabled:not(.selected):hover {
+            background: var(--secondaryColor, #424242);
+        }
+        .qllModeButtons button.selected {
+            background: var(--qllAccent);
+        }
+        #qllModes button:disabled {
+            opacity: .5;
+        }
+        #qllCustomBrowser {
+            display: grid;
+            grid-template-columns: 37% minmax(0, 1fr);
+            height: clamp(285px, 100dvh - 285px, 420px);
+        }
+        #qllCustomLists,
+        #qllEntries {
+            min-height: 0;
+            overflow-y: auto;
+            scrollbar-width: thin;
+            overscroll-behavior: contain;
+        }
+        #qllCustomLists {
+            position: relative;
+            background: color-mix(in srgb, var(--qllHeader) 43%, var(--qllPanel));
+            border-right: var(--qllDivider);
+        }
+        #qllSettingsModal .qllCustomList {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            min-height: 54px;
+            padding: 8px 12px;
+            border-bottom: var(--qllDivider);
+            text-align: left;
+            overflow-wrap: anywhere;
+        }
+        #qllSettingsModal .qllCustomList:hover {
+            background: color-mix(in srgb, currentColor 6%, transparent);
+        }
+        #qllSettingsModal .qllCustomList.selected {
+            background: var(--qllPanel);
+            box-shadow: inset 3px 0 var(--qllAccent);
+        }
+        .qllCustomList strong {
+            font-weight: normal;
+        }
+        .qllCustomList .fa-check {
+            color: var(--qllHighlight);
+            margin-left: auto;
+        }
+        #qllCustomBrowser small {
+            display: block;
+            font-size: 12px;
+        }
+        #qllCustomBrowser small,
+        #qllPreviewCount,
+        .qllCustomList .fa-fw,
+        #qllEntries i {
+            color: color-mix(in srgb, currentColor 78%, transparent);
+        }
+        #qllCustomPreview {
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+            padding: 12px 15px;
+            font-size: 13px;
+        }
+        .qllPreviewTitle,
+        .qllPreviewActions,
+        #qllPreviewModes,
+        #qllPreviewCount {
+            flex: none;
+        }
+        .qllPreviewTitle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+        #qllPreviewName {
+            margin: 0;
+            font-size: 18px;
+            line-height: 1.3;
+            font-weight: normal;
+            overflow-wrap: anywhere;
+        }
+        #qllPreviewModes {
+            margin-top: 10px;
+        }
+        #qllPreviewModes button {
+            flex: 1;
+            padding: 6px 3px;
+        }
+        #qllPreviewModes button:not(.selected) i {
+            display: none;
+        }
+        #qllPreviewModes button.selected i {
+            margin-right: 5px;
+        }
+        #qllEntries {
+            flex: 1;
+            margin: 10px 0;
+        }
+        #qllEntries > div {
+            display: flex;
+            align-items: baseline;
+            gap: 8px;
+            padding: 4px 0;
+            overflow-wrap: anywhere;
+        }
+        #qllEntries i {
+            flex: 0 0 15px;
+            font-size: 12px;
+            text-align: center;
+        }
+        .qllPreviewActions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px 15px;
+            border-top: var(--qllDivider);
+            padding-top: 7px;
+        }
+        #qllSettingsModal .qllPreviewActions button {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            min-height: 30px;
+        }
+        @media (max-width: 600px) {
+            #qllCustomBrowser {
+                grid-template-columns: minmax(0, 1fr);
+                height: auto;
+            }
+            #qllCustomLists {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                max-height: 170px;
+                border-right: 0;
+            }
+            #qllSettingsModal .qllCustomList {
+                gap: 6px;
+                padding: 7px 9px;
+            }
+            .qllCustomList .fa-fw {
+                display: none;
+            }
+            #qllCustomPreview {
+                height: clamp(310px, 100dvh - 440px, 420px);
+                padding: 10px;
+            }
+            .qllPreviewActions {
+                font-size: 12px;
+                column-gap: 9px;
+            }
+        }
+        #qllHotkeyTable td:last-child {
+            display: flex;
+            flex-direction: row-reverse;
+            align-items: center;
+            gap: 6px;
+        }
+        #qllHotkeyTable .hk-input {
+            width: 165px;
+            white-space: nowrap;
+        }
+        #qllHotkeyTable .recording {
+            outline: 2px solid var(--qllAccent);
+        }
+        #qllOpenButton {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin: 8px 0 0 auto;
             padding: 0;
             border: 0;
             background: transparent;
-            box-shadow: none;
             color: inherit;
+            font-size: 16px;
+            font-weight: bold;
             cursor: pointer;
         }
-        #qllHotkeyTable button.hk-clear:hover {
-            opacity: 0.7;
+        #qllOpenButton:is(:hover, :focus-visible) {
+            color: var(--accentColorContrast, #80c7ff);
         }
-        #qllHotkeyTable button.hk-input {
-            width: 200px;
-            color: black;
-            cursor: pointer;
-            user-select: none;
+        @media (max-width: 360px) {
+            .qllInfoTitle {
+                font-size: 16px;
+            }
         }
-        #qllHotkeyTable button.hk-input.unset {
-            color: gray;
+        @media (max-width: 700px) {
+            .qllSettingsColumns {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            .qllDraftFields,
+            .qllStandalone .qllDraftFields {
+                grid-template-columns: minmax(0, 1fr) minmax(125px, 1fr);
+            }
+            .qllStatusButtons {
+                grid-row: 3;
+            }
+            .qllPresetToggle {
+                justify-self: end;
+            }
+            .qllDraftFields .comment {
+                grid-column: 1 / -1;
+            }
+            .qllPresetList {
+                flex-basis: 100%;
+            }
         }
     `;
-    let style = document.getElementById("quickLoadListsStyle");
-    if (style) {
-        style.textContent = css.trim();
-    }
-    else {
-        style = document.createElement("style");
-        style.id = "quickLoadListsStyle";
-        style.textContent = css.trim();
-        document.head.appendChild(style);
-    }
+    document.head.appendChild(style);
 }
 
-
-// Manage hotkey bindings, recording, and settings editor.
+// Manage hotkey bindings, recording, and settings editor
 class HotkeyController {
     static bindingTypes = { key: "string", ctrl: "boolean", alt: "boolean", shift: "boolean" };
 
@@ -1188,7 +2060,7 @@ class HotkeyController {
         return uppercase;
     }
 
-    // Keep valid fields and silently replace invalid values with defaults.
+    // Keep valid fields and silently replace invalid values with defaults
     static normalizeBinding(value, fallback = { key: "", ctrl: false, alt: false, shift: false }) {
         if (!value || typeof value !== "object" || Array.isArray(value)) {
             return { ...fallback };
@@ -1206,7 +2078,7 @@ class HotkeyController {
         return binding;
     }
 
-    // Restore known actions and discard unrecognized saved entries.
+    // Restore known actions and discard unrecognized saved entries
     static normalizeBindings(value, defaults) {
         const bindings = {};
         if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -1263,15 +2135,22 @@ class HotkeyController {
         this.editors.clear();
     }
 
-    setBindings(value) {
+    // Prepare bindings for a backup restore without changing live settings
+    normalizeImportedBindings(value) {
         const imported = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-        this.stopRecording();
-
-        for (const [action] of this.entries) {
-            this.bindings[action] = Object.hasOwn(imported, action)
+        const bindings = {};
+        for (const [action, fallback] of Object.entries(this.defaults)) {
+            bindings[action] = Object.hasOwn(imported, action)
                 ? HotkeyController.normalizeBinding(imported[action])
-                : { ...this.defaults[action] };
+                : { ...fallback };
         }
+        return bindings;
+    }
+
+    setBindings(value) {
+        const bindings = this.normalizeImportedBindings(value);
+        this.stopRecording();
+        Object.assign(this.bindings, bindings);
         this.refreshEditors();
     }
 
@@ -1279,7 +2158,7 @@ class HotkeyController {
         if (this.recording || !this.isSupportedEvent(event)) return;
         const key = HotkeyController.normalizeKey(event.key);
 
-        // All matches intentionally run, including while typing and on repeated keydowns.
+        // All matches intentionally run, including while typing and on repeated keydowns
         for (const [action, definition] of this.entries) {
             const binding = this.bindings[action];
             if (!binding.key || binding.key !== key) continue;
